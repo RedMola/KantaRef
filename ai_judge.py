@@ -21,8 +21,10 @@ from judge import CATEGORY_MAX, Entry
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 DEFAULT_GEMINI_MODEL = "gemini-flash-latest"
 DEFAULT_OPENROUTER_MODEL = "openrouter/free"
+DEFAULT_NVIDIA_MODEL = "z-ai/glm-5.3-flash"
 
 SIDE_KEYS = {
     "logic": "논리력",

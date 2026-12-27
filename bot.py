@@ -28,8 +28,10 @@ from dotenv import load_dotenv
 
 from ai_judge import (
     DEFAULT_GEMINI_MODEL,
+    DEFAULT_NVIDIA_MODEL,
     DEFAULT_OPENROUTER_MODEL,
     GEMINI_BASE_URL,
+    NVIDIA_BASE_URL,
     OPENROUTER_BASE_URL,
     AIConfig,
     AISide,
@@ -65,6 +67,9 @@ def _ai_config_for(settings: GuildSettings) -> AIConfig | None:
     if settings.ai_api_key and settings.ai_provider == "openrouter":
         model = settings.ai_model or DEFAULT_OPENROUTER_MODEL
         return AIConfig("openrouter", settings.ai_api_key, OPENROUTER_BASE_URL, model)
+    if settings.ai_api_key and settings.ai_provider == "nvidia":
+        model = settings.ai_model or DEFAULT_NVIDIA_MODEL
+        return AIConfig("nvidia", settings.ai_api_key, NVIDIA_BASE_URL, model)
     if AI_CONFIG is None:
         return None
     if settings.ai_model:
@@ -82,6 +87,8 @@ def _detect_provider(api_key: str) -> str | None:
         return "gemini"
     if api_key.startswith("sk-or-"):
         return "openrouter"
+    if api_key.startswith("nvapi-"):
+        return "nvidia"
     return None
 
 
@@ -1361,7 +1368,7 @@ async def kb_ranking(interaction: discord.Interaction) -> None:
     칸타시간="칸타 기본 시간(분), 1~10",
     금지어="쉼표로 구분한 금지어 목록. '없음'이면 비웁니다",
     욕설감점="욕설·금지어 1회당 태도 감점 (0~5, 기본 3)",
-    AI키="AI 심판에 쓸 API 키. Gemini(AIza...) 또는 OpenRouter(sk-or-...) 키. '없음'이면 지웁니다",
+    AI키="AI 심판에 쓸 API 키. Gemini(AIza...), OpenRouter(sk-or-...), NVIDIA(nvapi-...) 키. '없음'이면 지웁니다",
     AI모델="AI 모델 이름 (선택). '없음'이면 기본 모델로 되돌립니다",
 )
 @app_commands.default_permissions(manage_guild=True)
@@ -1439,7 +1446,7 @@ async def kb_settings(
             return
         elif _detect_provider(key_text) is None:
             await interaction.response.send_message(
-                "AI 키 형식을 알 수 없습니다. Gemini 키는 AIza로, OpenRouter 키는 sk-or-로 시작합니다.",
+                "AI 키 형식을 알 수 없습니다. Gemini는 AIza, OpenRouter는 sk-or-, NVIDIA는 nvapi-로 시작합니다.",
                 ephemeral=True,
             )
             return
