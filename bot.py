@@ -328,7 +328,7 @@ def _challenge_embed(challenge: Challenge) -> discord.Embed:
         inline=True,
     )
     embed.set_footer(
-        text=f"{_judge_mode_text(_guild_id_of(challenge.channel))} · 상대만 수락/거절할 수 있습니다"
+        text=f"{_judge_mode_text(_guild_id_of(challenge.channel))} · 상대만 수락/거절 · 도전자만 취소"
     )
     return embed
 
@@ -600,7 +600,7 @@ def _status_embed(match: Match) -> discord.Embed:
 # ---------------------------------------------------------------------------
 
 class ChallengeView(discord.ui.View):
-    """도전장의 수락·거절 버튼."""
+    """도전장의 수락·거절·취소 버튼."""
 
     def __init__(self, challenge: Challenge) -> None:
         super().__init__(timeout=CHALLENGE_TIMEOUT)
@@ -613,8 +613,13 @@ class ChallengeView(discord.ui.View):
             label="거절", style=discord.ButtonStyle.danger, emoji="❌"
         )
         self.decline_button.callback = self._decline
+        self.cancel_button = discord.ui.Button(
+            label="취소", style=discord.ButtonStyle.secondary, emoji="🛑"
+        )
+        self.cancel_button.callback = self._cancel
         self.add_item(self.accept_button)
         self.add_item(self.decline_button)
+        self.add_item(self.cancel_button)
 
     def _active(self) -> bool:
         c = self.challenge
@@ -646,6 +651,19 @@ class ChallengeView(discord.ui.View):
         challenges.pop(c.channel.id, None)
         self.stop()
         await interaction.response.edit_message(embed=_declined_embed(c), view=None)
+
+    async def _cancel(self, interaction: discord.Interaction) -> None:
+        c = self.challenge
+        if not self._active():
+            await interaction.response.send_message("이미 처리된 도전장입니다.", ephemeral=True)
+            return
+        if interaction.user.id != c.challenger.id:
+            await interaction.response.send_message("도전자만 취소할 수 있습니다.", ephemeral=True)
+            return
+        c.resolved = True
+        challenges.pop(c.channel.id, None)
+        self.stop()
+        await interaction.response.edit_message(embed=_cancelled_challenge_embed(), view=None)
 
     async def on_timeout(self) -> None:
         c = self.challenge
