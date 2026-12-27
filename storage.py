@@ -57,9 +57,6 @@ class PlayerResult:
     user_id: int
     result: str  # "win" | "loss" | "tie"
     score: float
-    kanta: int = 0
-    jangae: int = 0
-    neutral: int = 0
 
 
 @dataclass
@@ -69,9 +66,6 @@ class UserStats:
     ties: int = 0
     rounds: int = 0
     total_score: float = 0.0
-    kanta: int = 0
-    jangae: int = 0
-    neutral: int = 0
     current_streak: int = 0
     best_streak: int = 0
 
@@ -137,9 +131,6 @@ class Storage:
                 ties INTEGER NOT NULL DEFAULT 0,
                 rounds INTEGER NOT NULL DEFAULT 0,
                 total_score REAL NOT NULL DEFAULT 0,
-                kanta INTEGER NOT NULL DEFAULT 0,
-                jangae INTEGER NOT NULL DEFAULT 0,
-                neutral INTEGER NOT NULL DEFAULT 0,
                 current_streak INTEGER NOT NULL DEFAULT 0,
                 best_streak INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (guild_id, user_id)
@@ -202,7 +193,7 @@ class Storage:
             self.conn.execute("ALTER TABLE history ADD COLUMN detail TEXT NOT NULL DEFAULT ''")
 
         stats_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(stats)")}
-        for column in ("kanta", "jangae", "neutral", "current_streak", "best_streak"):
+        for column in ("current_streak", "best_streak"):
             if column not in stats_columns:
                 self.conn.execute(
                     f"ALTER TABLE stats ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
@@ -300,18 +291,15 @@ class Storage:
             self.conn.execute(
                 """
                 INSERT INTO stats
-                    (guild_id, user_id, wins, losses, ties, rounds, total_score, kanta, jangae,
-                     neutral, current_streak, best_streak)
-                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                    (guild_id, user_id, wins, losses, ties, rounds, total_score,
+                     current_streak, best_streak)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
                 ON CONFLICT(guild_id, user_id) DO UPDATE SET
                     wins = stats.wins + excluded.wins,
                     losses = stats.losses + excluded.losses,
                     ties = stats.ties + excluded.ties,
                     rounds = stats.rounds + 1,
                     total_score = stats.total_score + excluded.total_score,
-                    kanta = stats.kanta + excluded.kanta,
-                    jangae = stats.jangae + excluded.jangae,
-                    neutral = stats.neutral + excluded.neutral,
                     current_streak = CASE
                         WHEN excluded.wins = 1 THEN stats.current_streak + 1
                         WHEN excluded.losses = 1 THEN 0
@@ -332,9 +320,6 @@ class Storage:
                     lost,
                     tie,
                     round(item.score, 1),
-                    item.kanta,
-                    item.jangae,
-                    item.neutral,
                     won,
                     won,
                 ),
@@ -371,9 +356,6 @@ class Storage:
             ties=row["ties"],
             rounds=row["rounds"],
             total_score=float(row["total_score"]),
-            kanta=row["kanta"],
-            jangae=row["jangae"],
-            neutral=row["neutral"],
             current_streak=row["current_streak"],
             best_streak=row["best_streak"],
         )

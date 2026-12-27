@@ -2,8 +2,8 @@
 
 슬래시 명령어:
     /키배 상대 [주제]          - 키배 도전장 (상대가 수락하면 시작)
-    /칸타 상대 [주제] [시간]    - 칸타 도전장 (수락하면 카운트다운 뒤 시작, 끝나면 자동 판정)
-    /장애타 상대 [주제] [시간]  - 장애타 도전장 (욕설 실력으로 자동 판정)
+    /칸타 상대 [주제] [시간]    - 칸타 도전장 (카운트다운 욕배틀, 끝나면 자동 판정)
+    /장애타 상대 [주제] [시간]  - 장애타 도전장 (일부러 오타를 섞어 욕하기, 끝나면 자동 판정)
     /근성타 상대 [주제] [시간]  - 근성타 도전장 (마지막까지 버티기로 자동 판정)
     /팀전 상대1 [상대2] [상대3] [팀원1] [팀원2] [주제] - 팀전 키배 바로 시작 (최대 3:3)
     /판결                      - 키배를 끝내고 판정
@@ -11,7 +11,7 @@
     /키배취소                  - 키배·칸타·장애타·근성타·속도전·도전장 취소
     /기권                      - 진행 중인 경기에서 기권 (상대 승리)
     /현황                      - 진행 중인 키배·도전장 상태
-    /전적 [유저]               - 전적·연승·업적·타입 누적 통계
+    /전적 [유저]               - 전적·연승·업적
     /랭킹 [이번달]             - 서버 랭킹 TOP 10 (전체 또는 이번 달)
     /시즌초기화                - 이번 달 시즌 전적 지우기 (관리자)
     /기보 [번호]               - 최근 판결 기록 또는 한 판 상세 보기
@@ -52,13 +52,11 @@ from judge import (
     Entry,
     JudgeRules,
     SideScore,
-    StyleReport,
     Verdict,
     disqualification_summary,
     judge,
     past_hits,
     score_side,
-    style_report,
 )
 from storage import (
     GuildSettings,
@@ -134,6 +132,10 @@ _CATEGORY_DISPLAY: dict[str, tuple[str, int]] = {
     "근거력": ("📎", 25),
     "반박력": ("🔁", 20),
     "태도": ("🙇", 20),
+    "공격력": ("⚔️", 30),
+    "꼬투리": ("🎯", 25),
+    "받아치기": ("🔁", 25),
+    "센스": ("🎨", 10),
     "욕설력": ("🤬", 40),
     "화력": ("🔥", 30),
     "독창성": ("🎨", 20),
@@ -447,20 +449,20 @@ def _challenge_embed(challenge: Challenge) -> discord.Embed:
     topic = _shorten(challenge.topic, 200) if challenge.topic else "자유 주제"
     if challenge.kind == "kanta":
         title = "🔢 칸타 도전장!"
-        mode = f"칸타 · {challenge.minutes}분 카운트 타자"
+        mode = f"칸타 · {challenge.minutes}분 카운트다운 욕배틀"
         rule = (
             f"{challenge.opponent.mention}이(가) **수락**을 누르면 3-2-1 카운트다운 뒤 시작합니다. "
             "시간이 끝나면 자동으로 판정합니다.\n"
-            "**칸타 규칙:** 욕설은 허용(감점 없음) · 과거 언급은 금지(어기면 즉시 실격)"
+            "**칸타 규칙:** 욕설은 허용(태도 점수 없음) · 꼬투리·받아치기·센스로 승부 · 과거 언급은 금지(어기면 즉시 실격)"
         )
         color = discord.Color.blurple()
     elif challenge.kind == "jangae":
         title = "💢 장애타 도전장!"
-        mode = f"장애타 · {challenge.minutes}분 욕설 실력 겨루기"
+        mode = f"장애타 · {challenge.minutes}분 일부러 오타 섞어 욕하기"
         rule = (
             f"{challenge.opponent.mention}이(가) **수락**을 누르면 3-2-1 카운트다운 뒤 시작합니다. "
             "시간이 끝나면 자동으로 판정합니다.\n"
-            "**장애타 규칙:** 욕설 허용(감점 없음) · 욕설을 얼마나 잘하는지(욕설력·화력·독창성·성실도)로 판정"
+            "**장애타 규칙:** 욕설 허용(감점 없음) · 욕설과 일부러 낸 오타로 승부(욕설력·화력·독창성·성실도)"
         )
         color = discord.Color.dark_magenta()
     elif challenge.kind == "geunseong":
@@ -586,11 +588,11 @@ def _kanta_start_embed(match: Match, minutes: int) -> discord.Embed:
     if match.kind == "jangae":
         title = "💢 장애타 시작!"
         body = (
-            f"지금부터 **{minutes}분** 동안 욕설 실력을 겨룹니다. 시간이 끝나면 봇이 **컷!**을 외치고 바로 판정합니다.\n"
+            f"지금부터 **{minutes}분** 동안 일부러 오타를 섞어 욕을 치며 겨룹니다. 시간이 끝나면 봇이 **컷!**을 외치고 바로 판정합니다.\n"
             "끝나기 전에는 `/판결`로 판정할 수 없습니다.\n\n"
-            "**장애타 규칙:** 욕설은 허용(감점 없음) · 욕설을 얼마나 잘하는지(욕설력·화력·독창성·성실도)로 판정"
+            "**장애타 규칙:** 욕설은 허용(감점 없음) · 욕설과 일부러 낸 오타의 실력(욕설력·화력·독창성·성실도)으로 판정"
         )
-        footer_rule = "욕설 실력으로 판정"
+        footer_rule = "일부러 오타 섞어 욕하기로 판정"
     elif match.kind == "geunseong":
         title = "💪 근성타 시작!"
         body = (
@@ -611,11 +613,12 @@ def _kanta_start_embed(match: Match, minutes: int) -> discord.Embed:
     else:
         title = "🔔 칸타 시작!"
         body = (
-            f"지금부터 **{minutes}분** 동안 타자를 칩니다. 시간이 끝나면 봇이 **컷!**을 외치고 바로 판정합니다.\n"
+            f"지금부터 **{minutes}분** 동안 욕설과 논리로 상대를 공격합니다. 시간이 끝나면 봇이 **컷!**을 외치고 바로 판정합니다.\n"
             "끝나기 전에는 `/판결`로 판정할 수 없습니다.\n\n"
-            "**칸타 규칙:** 욕설은 허용(감점 없음) · 과거 언급(아까, 지난번, 예전 등)은 금지(어기면 즉시 실격)"
+            "**칸타 규칙:** 욕설은 허용(태도 점수 없음) · 꼬투리·받아치기·센스로 승부 · "
+            "과거 언급(아까, 지난번, 예전 등)은 금지(어기면 즉시 실격)"
         )
-        footer_rule = "욕설 허용 · 과거 언급 실격"
+        footer_rule = "욕설 허용 · 꼬투리·받아치기·센스 · 과거 언급 실격"
     embed = discord.Embed(
         title=title,
         description=(
@@ -644,16 +647,6 @@ def _kanta_cancelled_embed(match: Match) -> discord.Embed:
     )
 
 
-def _style_summary(style: StyleReport) -> str:
-    if style.dominant is None:
-        return "➖ 판독 불가 (논리·공격 신호 없음)"
-    if style.dominant == "mixed":
-        return "🔀 혼합형 (칸타(논리타)와 장애타가 팽팽)"
-    if style.dominant == "kanta":
-        return f"🧠 칸타(논리타) 우세 ({style.dominant_percent}%)"
-    return f"💢 장애타 우세 ({style.dominant_percent}%)"
-
-
 def _side_field_value(side: SideScore, ai_side: AISide | None = None, *, jangae: bool = False) -> str:
     c = ai_side.categories if ai_side is not None else side.categories
     total = ai_side.total if ai_side is not None else side.total
@@ -671,15 +664,6 @@ def _side_field_value(side: SideScore, ai_side: AISide | None = None, *, jangae:
         lines.append(
             f"총점 **{total:.1f}점** · 발언 {side.message_count}개 · {side.char_count}자"
         )
-        st = side.style
-        lines.append(f"🔎 타입: {_style_summary(st)}")
-        lines.append(
-            f"🧠 칸타(논리타) {st.kanta}타 · 💢 장애타 {st.jangae}타 · ➖ 중립 {st.neutral}타"
-        )
-        if st.kanta_line:
-            lines.append(f"💬 대표 논리타: \"{_shorten(st.kanta_line, 80)}\"")
-        if st.jangae_line:
-            lines.append(f"💥 대표 장애타: \"{_shorten(st.jangae_line, 80)}\"")
     best_line = ai_side.best_line if ai_side is not None and ai_side.best_line else side.best_line
     if best_line:
         lines.append(f"💬 베스트 발언: \"{_shorten(best_line, 90)}\"")
@@ -744,7 +728,7 @@ def _verdict_embed(
     )
     if ai is not None:
         footer = (
-            f"🤖 AI 심판 ({ai.model}) · 타입 판독은 규칙 기반 · "
+            f"🤖 AI 심판 ({ai.model}) · "
             f"발언 {total_messages}개 · {elapsed}분 진행 · 재미로만 봐 주세요"
         )
     else:
@@ -840,12 +824,6 @@ def _status_embed(match: Match) -> discord.Embed:
         lines = [f"발언 **{score.message_count}개** · 현재 규칙 점수 **{score.total:.1f}점**"]
         if score.disqualified:
             lines.insert(0, "🚫 과거 언급으로 실격 상태")
-        if score.message_count:
-            st = score.style
-            lines.append(f"🔎 타입: {_style_summary(st)}")
-            lines.append(
-                f"🧠 칸타(논리타) {st.kanta}타 · 💢 장애타 {st.jangae}타 · ➖ 중립 {st.neutral}타"
-            )
         embed.add_field(name=_side_title(match, side), value="\n".join(lines), inline=False)
     embed.set_footer(text=f"{_judge_mode_text(guild_id)} · 최종 판정은 끝난 뒤에 나옵니다")
     return embed
@@ -1060,8 +1038,8 @@ def _rules_for_guild(
     return JudgeRules(
         banned_words=settings.banned_words,
         profanity_penalty=settings.profanity_penalty,
-        allow_profanity=kanta or jangae,
         forbid_past=kanta,
+        kanta=kanta,
         jangae=jangae,
         geunseong=geunseong,
         window_start=window_start,
@@ -1245,17 +1223,11 @@ def _match_from_snapshot(data: dict, channel: object) -> Match:
 
 
 def _record_stats(match: Match, verdict: Verdict, ai: AIVerdict | None) -> None:
-    """판정 결과를 참가자별 전적과 타입 통계에 쌓는다."""
+    """판정 결과를 참가자별 전적에 쌓는다."""
     guild_id = _guild_id_of(match.channel)
     if not guild_id:
         return
     winner = ai.winner if ai is not None else verdict.winner
-    rules = _rules_for_guild(
-        guild_id,
-        kanta=match.kind == "kanta",
-        jangae=match.kind == "jangae",
-        geunseong=match.kind == "geunseong",
-    )
     results: list[PlayerResult] = []
     for side, (rule_side, ai_side) in enumerate(
         ((verdict.a, ai.a if ai is not None else None), (verdict.b, ai.b if ai is not None else None))
@@ -1268,16 +1240,8 @@ def _record_stats(match: Match, verdict: Verdict, ai: AIVerdict | None) -> None:
             result = "loss"
         team_score = ai_side.total if ai_side is not None else rule_side.total
         for player in match.teams[side]:
-            report = style_report(match.entries.get(player.id, []), rules)
             results.append(
-                PlayerResult(
-                    user_id=player.id,
-                    result=result,
-                    score=team_score,
-                    kanta=report.kanta,
-                    jangae=report.jangae,
-                    neutral=report.neutral,
-                )
+                PlayerResult(user_id=player.id, result=result, score=team_score)
             )
     try:
         storage().record_results(guild_id, results)
@@ -2369,7 +2333,7 @@ async def kb_status(interaction: discord.Interaction) -> None:
     await interaction.response.send_message("이 채널에는 진행 중인 키배나 도전장이 없습니다.", ephemeral=True)
 
 
-@bot.tree.command(name="전적", description="유저의 전적과 타입 누적 통계를 보여 줍니다.")
+@bot.tree.command(name="전적", description="유저의 전적과 연승·업적을 보여 줍니다.")
 @app_commands.describe(유저="전적을 볼 유저 (선택, 기본은 나)")
 @app_commands.guild_only()
 async def kb_record(interaction: discord.Interaction, 유저: discord.Member | None = None) -> None:
@@ -2387,25 +2351,13 @@ async def kb_record(interaction: discord.Interaction, 유저: discord.Member | N
         f"승률 **{stats.win_rate:.1f}%** · 평균 점수 **{stats.avg_score:.1f}점**"
         f"{streak}"
     )
-    typed = stats.kanta + stats.jangae
-    kanta_percent = round(stats.kanta / typed * 100) if typed else 0
-    jangae_percent = 100 - kanta_percent if typed else 0
-    embed.add_field(
-        name="발언 타입 누적",
-        value=(
-            f"🧠 칸타(논리타) {stats.kanta}타 ({kanta_percent}%)\n"
-            f"💢 장애타 {stats.jangae}타 ({jangae_percent}%)\n"
-            f"➖ 중립 {stats.neutral}타"
-        ),
-        inline=False,
-    )
     earned = _achievements(stats)
     embed.add_field(
         name="업적",
         value=" · ".join(earned) if earned else "아직 업적이 없습니다.",
         inline=False,
     )
-    embed.set_footer(text="팀전은 팀 점수를 각자에게 기록합니다. 타입은 규칙 기반 판독 결과를 쌓습니다. 기권·실격 패배도 전적에 들어갑니다.")
+    embed.set_footer(text="팀전은 팀 점수를 각자에게 기록합니다. 기권·실격 패배도 전적에 들어갑니다.")
     await interaction.response.send_message(embed=embed)
 
 
@@ -2705,13 +2657,13 @@ HELP_SECTIONS: tuple[tuple[str, str], ...] = (
     ),
     (
         "🔢 칸타",
-        "`/칸타 상대 [주제] [시간]` — 수락하면 3-2-1 카운트다운 뒤 시작하고, 시간(1~10분)이 끝나면 자동으로 판정합니다. "
-        "칸타에서는 욕설이 허용이고, 과거 언급은 즉시 실격입니다.",
+        "`/칸타 상대 [주제] [시간]` — 카운트다운 욕배틀입니다. 수락하면 3-2-1 카운트다운 뒤 시작하고, 시간(1~10분)이 끝나면 자동으로 판정합니다. "
+        "욕설은 허용(태도 점수 없음)이고, 꼬투리·받아치기·센스로 승부를 가립니다. 과거 언급은 즉시 실격입니다.",
     ),
     (
         "💢 장애타",
-        "`/장애타 상대 [주제] [시간]` — 수락하면 3-2-1 카운트다운 뒤 시작하고, 시간(1~10분)이 끝나면 자동으로 판정합니다. "
-        "욕설은 허용이고, 욕설을 얼마나 잘하는지(욕설력·화력·독창성·성실도)로 판정합니다.",
+        "`/장애타 상대 [주제] [시간]` — 칸타와 별개인 장애타 도전장입니다. 수락하면 3-2-1 카운트다운 뒤 시작하고, 시간(1~10분)이 끝나면 자동으로 판정합니다. "
+        "욕설은 허용이고, 일부러 오타를 섞어 욕하는 실력(욕설력·화력·독창성·성실도)으로 판정합니다.",
     ),
     (
         "💪 근성타",
@@ -2739,7 +2691,7 @@ HELP_SECTIONS: tuple[tuple[str, str], ...] = (
     ),
     (
         "📊 기록",
-        "`/전적 [유저]` — 승패·승률·연승·업적·발언 타입 통계\n"
+        "`/전적 [유저]` — 승패·승률·연승·업적\n"
         "`/랭킹 [이번달]` — 서버 랭킹 TOP 10 (전체 또는 이번 달)\n"
         "`/기보 [번호]` — 최근 판결 기록 5판, 번호를 넣으면 한 판 상세\n"
         "`/진단` — 봇이 이 채널을 읽고 보낼 수 있는지 확인",
@@ -2823,7 +2775,7 @@ async def kb_diag(interaction: discord.Interaction) -> None:
     근성타시간="근성타 기본 시간(분), 1~10",
     매치시간="키배 제한 시간(분), 1~120. 0이면 기본값",
     금지어="쉼표로 구분한 금지어 목록. '없음'이면 비웁니다",
-    욕설감점="욕설·금지어 1회당 태도 감점 (0~5, 기본 3)",
+    욕설감점="기본 키배 욕설·금지어 1회당 태도 감점 (0~5, 기본 3). 칸타 등 전용 모드에는 적용 안 함",
     투표점수="관전자 예측 표 차이 1표당 반영 점수(0~10, 0이면 끔)",
     AI말투="AI 심판 말투 (진지, 해설가, 냉정. '없음'이면 기본)",
     알림역할="경기가 시작될 때 멘션할 역할",

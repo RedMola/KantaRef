@@ -17,6 +17,16 @@ CATEGORY_MAX: dict[str, int] = {
     "성실도": 10,
 }
 
+# 칸타 전용 채점 항목: 욕설과 논리로 상대를 공격하는 욕배틀 실력을 본다.
+# 카운트다운 타자(칸타)는 욕설이 허용이고 태도 점수를 매기지 않는다.
+KANTA_CATEGORY_MAX: dict[str, int] = {
+    "공격력": 30,
+    "꼬투리": 25,
+    "받아치기": 25,
+    "센스": 10,
+    "성실도": 10,
+}
+
 # 장애타 전용 채점 항목: 욕설을 얼마나 잘하는지를 본다.
 JANGAE_CATEGORY_MAX: dict[str, int] = {
     "욕설력": 40,
@@ -55,14 +65,14 @@ CITATION_WORDS = (
     "조사", "설문", "전문가", "판례", "법률", "헌법", "규정", "공식 문서", "레퍼런스",
 )
 
-# 태도 점수를 크게 깎는 욕설
+# 기본 키배 태도 감점, 칸타·장애타 공격력 판정에 쓰는 욕설
 PROFANITY = (
     "시발", "씨발", "ㅅㅂ", "ㅆㅂ", "병신", "븅신", "ㅄ", "지랄", "염병", "꺼져", "닥쳐",
     "개소리", "헛소리", "미친", "정신 나갔", "뇌가 없", "찐따", "급식충", "틀딱", "한심",
     "멍청", "바보", "등신", "개같",
 )
 
-# 태도 점수를 조금 깎는 비하·조롱 표현
+# 기본 키배 태도 감점, 칸타·장애타 공격력 판정에 쓰는 비하·조롱 표현
 MOCKING = (
     "니가 뭔데", "너나 잘", "수준", "어쩌라고", "그래서 뭐", "초딩", "국평오", "알바",
     "웃기고 있네", "웃긴다", "말도 안 되는 소리", "코미디", "쇼 하네",
@@ -85,10 +95,19 @@ PAST_WORDS = (
     "그 전에", "전에 했", "전에 말했", "전에 말한", "하던 말", "직전 판", "앞판",
 )
 
-# 발언별 타입 판독
-STYLE_KANTA = "kanta"  # 칸타(논리타)
-STYLE_JANGAE = "jangae"  # 장애타
-STYLE_MIXED = "mixed"
+# 칸타 꼬투리: 상대 말의 허점·모순·오타를 집어 공격하는 표현
+EXPLOIT_WORDS = (
+    "오타", "틀렸", "잘못", "말이 안", "말도 안", "그건", "그게", "네 말", "니 말",
+    "너 말", "그 주장", "그 말은", "허점", "꼬투리", "근거가 없", "증명", "반박",
+    "뭔 소리", "무슨 소리", "어이없", "웃기", "개소리", "헛소리", "정신",
+)
+
+# 칸타 받아치기: 상대 공격을 방어하거나 반박으로 되받아치는 표현
+COUNTER_WORDS = (
+    "하지만", "그렇지만", "그런데", "오히려", "반대로", "어째서", "아니다", "아니라",
+    "아닌데", "그렇지 않", "않다", "그렇게 따지면", "역으로", "되받아", "니가", "네가",
+    "너나", "그래서 뭐", "어쩌라고",
+)
 
 
 @dataclass(frozen=True)
@@ -96,9 +115,9 @@ class JudgeRules:
     """서버별·경기별 판정 규칙. 기본값은 코드에 박힌 목록 그대로다."""
 
     banned_words: tuple[str, ...] = ()
-    profanity_penalty: float = 3.0  # 욕설·금지어 1회당 태도 감점
-    allow_profanity: bool = False  # 칸타·장애타: 욕설은 허용이라 감점하지 않는다
+    profanity_penalty: float = 3.0  # 기본 키배: 욕설·금지어 1회당 태도 감점
     forbid_past: bool = False  # 칸타: 과거 언급 금지 (과거배제). 어기면 실격
+    kanta: bool = False  # 칸타: 욕설·꼬투리·받아치기·센스로 채점 (태도 점수 없음)
     jangae: bool = False  # 장애타: 욕설 실력(욕설력·화력·독창성·성실도)으로 채점
     geunseong: bool = False  # 근성타: 마지막까지 버틴 정도(지속력·물량·꾸준함·성실도)로 채점
     window_start: float = 0.0  # 근성타 진행 시작 시각 (지속력·꾸준함 계산용)
@@ -119,19 +138,6 @@ class Entry:
 
 
 @dataclass
-class StyleReport:
-    """발언별 타입 판독 결과."""
-
-    kanta: int = 0  # 칸타(논리타)로 분류된 발언 수
-    jangae: int = 0  # 장애타로 분류된 발언 수
-    neutral: int = 0  # 중립(판독 불가·도배) 발언 수
-    dominant: str | None = None  # STYLE_KANTA | STYLE_JANGAE | STYLE_MIXED | None
-    dominant_percent: int = 0
-    kanta_line: str | None = None
-    jangae_line: str | None = None
-
-
-@dataclass
 class SideScore:
     categories: dict[str, float]
     total: float
@@ -139,7 +145,6 @@ class SideScore:
     char_count: int
     best_line: str | None
     notes: list[str] = field(default_factory=list)
-    style: StyleReport = field(default_factory=StyleReport)
     disqualified: bool = False  # 과거 언급 금지 위반으로 실격
 
 
@@ -169,17 +174,9 @@ def _banned_hits(text: str, rules: JudgeRules) -> int:
     return sum(low.count(word.lower()) for word in rules.banned_words if word)
 
 
-def _raw_attack_hits(text: str, rules: JudgeRules) -> int:
-    """욕설과 서버 금지어를 합친 횟수. (타입 판독용)"""
-    return sum(text.count(word) for word in PROFANITY) + _banned_hits(text, rules)
-
-
 def _attack_word_hits(text: str, rules: JudgeRules) -> int:
-    """태도 감점 대상이 되는 욕설·금지어 횟수. 칸타처럼 욕설이 허용되면 욕설은 세지 않는다."""
-    hits = _banned_hits(text, rules)
-    if not rules.allow_profanity:
-        hits += sum(text.count(word) for word in PROFANITY)
-    return hits
+    """기본 키배의 태도 감점 대상이 되는 욕설·금지어 횟수."""
+    return _banned_hits(text, rules) + sum(text.count(word) for word in PROFANITY)
 
 
 def past_hits(text: str) -> int:
@@ -215,77 +212,6 @@ def _best_line(entries: list[Entry], rules: JudgeRules) -> str | None:
             best_value = value
             best_text = text
     return best_text
-
-
-def _entry_points(entry: Entry, rules: JudgeRules) -> tuple[float, float]:
-    """발언 하나에서 논리 신호와 공격 신호의 세기를 잰다."""
-    text = entry.content
-    if not text.strip():
-        return 0.0, 0.0
-    logic = (
-        sum(text.count(word) for word in LOGIC_WORDS) * 2.2
-        + sum(text.count(word) for word in REBUTTAL_WORDS) * 1.5
-        + sum(text.count(word) for word in CITATION_WORDS) * 2.0
-        + len(URL_RE.findall(text)) * 3.0
-        + len(NUMBER_RE.findall(LIST_RE.sub("", text))) * 0.5
-        + (2.0 if entry.replied_to_opponent else 0.0)
-    )
-    # 문장 부호만으로는 논리타가 되지 않도록, 다른 논리 신호가 있을 때만 더한다.
-    if logic > 0.0:
-        logic += min(len(SENTENCE_RE.findall(text)), 4) * 0.4
-    attack = (
-        _raw_attack_hits(text, rules) * 3.0
-        + sum(text.count(word) for word in MOCKING) * 2.0
-        + len(LAUGH_RE.findall(text)) * 2.0
-    )
-    return logic, attack
-
-
-def style_report(entries: list[Entry], rules: JudgeRules = DEFAULT_RULES) -> StyleReport:
-    """발언을 칸타(논리타)와 장애타로 나눠 센다."""
-    report = StyleReport()
-    seen: set[str] = set()
-    best_kanta = (-1.0, -1)
-    best_jangae = (-1.0, -1)
-
-    for entry in entries:
-        key = re.sub(r"\s+", "", entry.content)
-        if not key or key in seen:
-            report.neutral += 1
-            continue
-        seen.add(key)
-
-        logic, attack = _entry_points(entry, rules)
-        if logic == 0.0 and attack == 0.0:
-            report.neutral += 1
-            continue
-
-        if attack > logic:
-            report.jangae += 1
-            rank = (attack, len(entry.content))
-            if rank > best_jangae:
-                best_jangae = rank
-                report.jangae_line = entry.content.strip()
-        else:
-            report.kanta += 1
-            rank = (logic, len(entry.content))
-            if rank > best_kanta:
-                best_kanta = rank
-                report.kanta_line = entry.content.strip()
-
-    typed = report.kanta + report.jangae
-    if typed == 0:
-        return report
-    if report.kanta > report.jangae:
-        report.dominant = STYLE_KANTA
-        report.dominant_percent = round(report.kanta / typed * 100)
-    elif report.jangae > report.kanta:
-        report.dominant = STYLE_JANGAE
-        report.dominant_percent = round(report.jangae / typed * 100)
-    else:
-        report.dominant = STYLE_MIXED
-        report.dominant_percent = 50
-    return report
 
 
 def _score_jangae(entries: list[Entry], rules: JudgeRules) -> SideScore:
@@ -337,7 +263,90 @@ def _score_jangae(entries: list[Entry], rules: JudgeRules) -> SideScore:
         message_count=message_count,
         char_count=char_count,
         best_line=best_line,
-        style=style_report(entries, rules),
+    )
+
+
+def _score_kanta(entries: list[Entry], rules: JudgeRules) -> SideScore:
+    """칸타 채점: 욕설과 논리로 상대를 공격하는 욕배틀 실력을 본다."""
+    if not entries:
+        score = _empty_score()
+        score.categories = {name: 0.0 for name in KANTA_CATEGORY_MAX}
+        return score
+
+    text = "\n".join(entry.content for entry in entries if entry.content)
+    char_count = len(re.sub(r"\s", "", text))
+    message_count = len(entries)
+
+    attack_terms = tuple(
+        dict.fromkeys(word for word in (*PROFANITY, *MOCKING, *rules.banned_words) if word)
+    )
+    attack_hits = sum(text.count(word) for word in attack_terms)
+    distinct_attacks = sum(1 for word in attack_terms if word in text)
+    exploit_hits = sum(text.count(word) for word in EXPLOIT_WORDS)
+    counter_hits = sum(text.count(word) for word in COUNTER_WORDS)
+    reply_count = sum(1 for entry in entries if entry.replied_to_opponent)
+    question_count = min(text.count("?"), 5)
+
+    attack = min(KANTA_CATEGORY_MAX["공격력"], attack_hits * 2.0)
+    exploit = min(
+        KANTA_CATEGORY_MAX["꼬투리"], exploit_hits * 2.0 + min(reply_count, 3) * 4
+    )
+    counter = min(
+        KANTA_CATEGORY_MAX["받아치기"], counter_hits * 1.5 + question_count * 1.5
+    )
+    sense = min(
+        KANTA_CATEGORY_MAX["센스"],
+        distinct_attacks * 2.5 + len(LAUGH_RE.findall(text)) * 1.0,
+    )
+
+    normalized = [re.sub(r"\s+", "", entry.content) for entry in entries if entry.content.strip()]
+    duplicate_count = len(normalized) - len(set(normalized))
+    sincerity = max(
+        0.0,
+        min(KANTA_CATEGORY_MAX["성실도"], message_count * 1.2 + char_count / 120)
+        - duplicate_count * 1.0,
+    )
+
+    categories = {
+        "공격력": round(attack, 1),
+        "꼬투리": round(exploit, 1),
+        "받아치기": round(counter, 1),
+        "센스": round(sense, 1),
+        "성실도": round(sincerity, 1),
+    }
+
+    best_line: str | None = None
+    best_rank = float("-inf")
+    for entry in entries:
+        content = entry.content.strip()
+        if not content:
+            continue
+        rank = (
+            sum(content.count(word) for word in attack_terms) * 2.0
+            + sum(content.count(word) for word in EXPLOIT_WORDS) * 2.0
+            + sum(content.count(word) for word in COUNTER_WORDS) * 1.5
+            + (4.0 if entry.replied_to_opponent else 0.0)
+            + len(content) / 120
+        )
+        if rank > best_rank:
+            best_rank = rank
+            best_line = content
+
+    past_count = past_hits(text) if rules.forbid_past else 0
+    notes: list[str] = []
+    if past_count:
+        notes.append(f"과거 언급 {past_count}회 (실격)")
+    if duplicate_count:
+        notes.append(f"같은 말 도배 {duplicate_count}회")
+
+    return SideScore(
+        categories=categories,
+        total=round(sum(categories.values()), 1),
+        message_count=message_count,
+        char_count=char_count,
+        best_line=best_line,
+        notes=notes,
+        disqualified=bool(past_count),
     )
 
 
@@ -401,12 +410,13 @@ def _score_geunseong(entries: list[Entry], rules: JudgeRules) -> SideScore:
         message_count=message_count,
         char_count=char_count,
         best_line=best_line,
-        style=style_report(entries, rules),
     )
 
 
 def score_side(entries: list[Entry], rules: JudgeRules = DEFAULT_RULES) -> SideScore:
     """발언 목록 하나를 채점한다. (판정과 현황 표시에 함께 쓴다)"""
+    if rules.kanta:
+        return _score_kanta(entries, rules)
     if rules.geunseong:
         return _score_geunseong(entries, rules)
     if rules.jangae:
@@ -480,10 +490,7 @@ def score_side(entries: list[Entry], rules: JudgeRules = DEFAULT_RULES) -> SideS
 
     notes: list[str] = []
     if profanity_hits:
-        if rules.allow_profanity:
-            label = "금지어"
-        else:
-            label = "욕설·금지어" if rules.banned_words else "욕설"
+        label = "욕설·금지어" if rules.banned_words else "욕설"
         notes.append(f"{label} {profanity_hits}회")
     if mocking_hits:
         notes.append(f"비하·조롱 {mocking_hits}회")
@@ -499,7 +506,6 @@ def score_side(entries: list[Entry], rules: JudgeRules = DEFAULT_RULES) -> SideS
         char_count=char_count,
         best_line=_best_line(entries, rules),
         notes=notes,
-        style=style_report(entries, rules),
         disqualified=bool(past_count),
     )
 
