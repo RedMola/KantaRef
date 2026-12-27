@@ -1001,8 +1001,16 @@ async def _send_message(
 
     봇이 그 채널에 직접 보낼 권한이 없으면(403) 상호작용 응답(웹훅)으로 대신 보낸다.
     """
+    # 값이 None인 인자는 넘기지 않는다. (웹훅 send는 view=None을 받지 않는다)
+    options: dict[str, object] = {}
+    if content is not None:
+        options["content"] = content
+    if embed is not None:
+        options["embed"] = embed
+    if view is not None:
+        options["view"] = view
     try:
-        return await match.channel.send(content=content, embed=embed, view=view)
+        return await match.channel.send(**options)
     except discord.Forbidden:
         if fallback is None:
             raise
@@ -1012,7 +1020,7 @@ async def _send_message(
                 "[권한] 봇이 채널에 직접 메시지를 보낼 수 없어 상호작용 응답으로 대신 보냅니다. "
                 "봇에게 '채널 보기', '메시지 보내기', '링크 첨부' 권한을 주세요."
             )
-        return await fallback(content=content, embed=embed, view=view)
+        return await fallback(**options)
 
 
 async def _conclude(
