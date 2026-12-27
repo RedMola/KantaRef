@@ -62,6 +62,13 @@ NUMBER_RE = re.compile(
 )
 LAUGH_RE = re.compile(r"[ㅋㅎ]{3,}")
 
+# 칸타에서 금지하는 과거 언급 표현 (과거배제)
+PAST_WORDS = (
+    "아까", "지난번", "지난 번", "지난판", "지난 판", "지난 경기", "지난 게임",
+    "저번", "예전", "과거", "그때", "옛날", "전판", "전 판", "어제",
+    "그 전에", "전에 했", "전에 말했", "전에 말한", "하던 말", "직전 판", "앞판",
+)
+
 # 발언별 타입 판독
 STYLE_KANTA = "kanta"  # 칸타(논리타)
 STYLE_JANGAE = "jangae"  # 장애타
@@ -70,10 +77,13 @@ STYLE_MIXED = "mixed"
 
 @dataclass(frozen=True)
 class JudgeRules:
-    """서버별 판정 규칙. 기본값은 코드에 박힌 목록 그대로다."""
+    """서버별·경기별 판정 규칙. 기본값은 코드에 박힌 목록 그대로다."""
 
     banned_words: tuple[str, ...] = ()
     profanity_penalty: float = 3.0  # 욕설·금지어 1회당 태도 감점
+    allow_profanity: bool = False  # 칸타: 욕설은 허용이라 감점하지 않는다
+    forbid_past: bool = False  # 칸타: 과거 언급 금지 (과거배제)
+    past_penalty: float = 3.0  # 과거 언급 1회당 태도 감점
 
 
 DEFAULT_RULES = JudgeRules()
@@ -139,9 +149,22 @@ def _banned_hits(text: str, rules: JudgeRules) -> int:
     return sum(low.count(word.lower()) for word in rules.banned_words if word)
 
 
-def _attack_word_hits(text: str, rules: JudgeRules) -> int:
-    """욕설과 서버 금지어를 합친 횟수."""
+def _raw_attack_hits(text: str, rules: JudgeRules) -> int:
+    """욕설과 서버 금지어를 합친 횟수. (타입 판독용)"""
     return sum(text.count(word) for word in PROFANITY) + _banned_hits(text, rules)
+
+
+def _attack_word_hits(text: str, rules: JudgeRules) -> int:
+    """태도 감점 대상이 되는 욕설·금지어 횟수. 칸타처럼 욕설이 허용되면 욕설은 세지 않는다."""
+    hits = _banned_hits(text, rules)
+    if not rules.allow_profanity:
+        hits += sum(text.count(word) for word in PROFANITY)
+    return hits
+
+
+def _past_hits(text: str) -> int:
+    """과거 언급 표현 횟수. (칸타 과거배제)"""
+    return sum(text.count(word) for word in PAST_WORDS)
 
 
 def _best_line(entries: list[Entry], rules: JudgeRules) -> str | None:
@@ -182,7 +205,7 @@ def _entry_points(entry: Entry, rules: JudgeRules) -> tuple[float, float]:
     if logic > 0.0:
         logic += min(len(SENTENCE_RE.findall(text)), 4) * 0.4
     attack = (
-        _attack_word_hits(text, rules) * 3.0
+        _raw_attack_hits(text, rules) * 3.0
         + sum(text.count(word) for word in MOCKING) * 2.0
         + len(LAUGH_RE.findall(text)) * 2.0
     )
@@ -276,12 +299,17 @@ def score_side(entries: list[Entry], rules: JudgeRules = DEFAULT_RULES) -> SideS
         rebuttal_hits * 2 + min(reply_count, 3) * 4 + question_count * 0.5,
     )
 
-    # 태도 (20): 감점 방식. 욕설·금지어는 서버 설정 감점 폭을 따른다.
+    # 태도 (20): 감점 방식. 욕설·금지어는 서버 설정 감점 폭을 따르고,
+    # 칸타에서는 욕설 감점 대신 과거 언급을 감점한다.
     profanity_hits = _attack_word_hits(text, rules)
     mocking_hits = sum(text.count(word) for word in MOCKING) + len(LAUGH_RE.findall(text))
+    past_hits = _past_hits(text) if rules.forbid_past else 0
     manner = max(
         0.0,
-        CATEGORY_MAX["태도"] - profanity_hits * rules.profanity_penalty - mocking_hits * 1.0,
+        CATEGORY_MAX["태도"]
+        - profanity_hits * rules.profanity_penalty
+        - mocking_hits * 1.0
+        - past_hits * rules.past_penalty,
     )
 
     # 성실도 (10): 발언 수와 글자 수, 같은 말 도배는 감점
@@ -302,10 +330,15 @@ def score_side(entries: list[Entry], rules: JudgeRules = DEFAULT_RULES) -> SideS
 
     notes: list[str] = []
     if profanity_hits:
-        label = "욕설·금지어" if rules.banned_words else "욕설"
+        if rules.allow_profanity:
+            label = "금지어"
+        else:
+            label = "욕설·금지어" if rules.banned_words else "욕설"
         notes.append(f"{label} {profanity_hits}회")
     if mocking_hits:
         notes.append(f"비하·조롱 {mocking_hits}회")
+    if past_hits:
+        notes.append(f"과거 언급 {past_hits}회")
     if duplicate_count:
         notes.append(f"같은 말 도배 {duplicate_count}회")
 

@@ -314,7 +314,8 @@ def _challenge_embed(challenge: Challenge) -> discord.Embed:
         mode = f"칸타 · {challenge.minutes}분 카운트 타자"
         rule = (
             f"{challenge.opponent.mention}이(가) **수락**을 누르면 3-2-1 카운트다운 뒤 시작합니다. "
-            "시간이 끝나면 자동으로 판정합니다."
+            "시간이 끝나면 자동으로 판정합니다.\n"
+            "**칸타 규칙:** 욕설은 허용(감점 없음) · 과거 언급은 금지(어기면 태도 감점)"
         )
         color = discord.Color.blurple()
     else:
@@ -420,7 +421,8 @@ def _kanta_start_embed(match: Match, minutes: int) -> discord.Embed:
             f"{_versus_text(match)}\n"
             f"**주제:** {topic}\n\n"
             f"지금부터 **{minutes}분** 동안 타자를 칩니다. 시간이 끝나면 봇이 **컷!**을 외치고 바로 판정합니다.\n"
-            "끝나기 전에는 `/판결`로 판정할 수 없습니다."
+            "끝나기 전에는 `/판결`로 판정할 수 없습니다.\n\n"
+            "**칸타 규칙:** 욕설은 허용(감점 없음) · 과거 언급(아까, 지난번, 예전 등)은 금지(어기면 태도 감점)"
         ),
         color=discord.Color.green(),
     )
@@ -585,7 +587,7 @@ def _settings_embed(settings: GuildSettings) -> discord.Embed:
 
 def _status_embed(match: Match) -> discord.Embed:
     guild_id = _guild_id_of(match.channel)
-    rules = _rules_for_guild(guild_id)
+    rules = _rules_for_guild(guild_id, kanta=match.kind == "kanta")
     now = time.time()
     if match.kind == "kanta":
         title = "📋 칸타 현황"
@@ -793,11 +795,13 @@ def _guild_id_of(channel: object) -> int:
     return int(getattr(guild, "id", 0) or 0)
 
 
-def _rules_for_guild(guild_id: int) -> JudgeRules:
+def _rules_for_guild(guild_id: int, *, kanta: bool = False) -> JudgeRules:
     settings = storage().get_settings(guild_id)
     return JudgeRules(
         banned_words=settings.banned_words,
         profanity_penalty=settings.profanity_penalty,
+        allow_profanity=kanta,
+        forbid_past=kanta,
     )
 
 
@@ -808,11 +812,10 @@ async def _judge_match(match: Match) -> tuple[Verdict, AIVerdict | None, bool]:
     """
     entries_a = match.side_entries(0)
     entries_b = match.side_entries(1)
-    settings = storage().get_settings(_guild_id_of(match.channel))
-    rules = JudgeRules(
-        banned_words=settings.banned_words,
-        profanity_penalty=settings.profanity_penalty,
-    )
+    guild_id = _guild_id_of(match.channel)
+    settings = storage().get_settings(guild_id)
+    is_kanta = match.kind == "kanta"
+    rules = _rules_for_guild(guild_id, kanta=is_kanta)
     verdict = judge(entries_a, entries_b, rules=rules)
     config = _ai_config_for(settings)
     if config is None:
@@ -827,6 +830,7 @@ async def _judge_match(match: Match) -> tuple[Verdict, AIVerdict | None, bool]:
             _side_ai_name(match, 1),
             entries_b,
             banned_words=settings.banned_words,
+            kanta=is_kanta,
         )
     except Exception as exc:  # AIJudgeError를 포함해 어떤 실패든 규칙 기반으로 대체
         print(f"[AI] 판정에 실패해 규칙 기반으로 대체합니다: {exc}")
@@ -853,7 +857,7 @@ def _record_stats(match: Match, verdict: Verdict, ai: AIVerdict | None) -> None:
     if not guild_id:
         return
     winner = ai.winner if ai is not None else verdict.winner
-    rules = _rules_for_guild(guild_id)
+    rules = _rules_for_guild(guild_id, kanta=match.kind == "kanta")
     results: list[PlayerResult] = []
     for side, (rule_side, ai_side) in enumerate(
         ((verdict.a, ai.a if ai is not None else None), (verdict.b, ai.b if ai is not None else None))

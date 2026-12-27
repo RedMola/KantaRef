@@ -51,7 +51,7 @@ SYSTEM_PROMPT = """너는 한국 인터넷 커뮤니티의 '키배(키보드 배
 - logic (논리력, 0~25): 주장이 일관되고 논리적으로 이어지는가. 연결어, 근거 제시, 반박 구조를 본다.
 - evidence (근거력, 0~25): 링크, 숫자·통계, 출처, 구체적 사례, 첨부 자료가 있는가.
 - rebuttal (반박력, 0~20): 상대의 주장을 정확히 짚어 반박하는가. 상대 발언에 답장한 것은 반박으로 인정한다.
-- manner (태도, 0~20): 예의와 품격. 욕설, 인신공격, 비하·조롱, 도배는 크게 감점한다.
+- manner (태도, 0~20): 예의와 품격. 욕설, 인신공격, 비하·조롱, 도배는 크게 감점한다. 단, 아래에 '칸타 규칙'이 있으면 욕설은 감점하지 않고 과거 언급을 감점한다.
 - effort (성실도, 0~10): 성의 있게 여러 번, 충분히 답했는가. 같은 말 반복은 감점한다.
 
 [규칙]
@@ -184,9 +184,15 @@ def build_prompt(
     name_b: str,
     entries_b: list[Entry],
     banned_words: tuple[str, ...] = (),
+    kanta: bool = False,
 ) -> str:
     topic_text = _normalize(topic)[:200] if topic else "자유 주제"
     header = f"[주제] {topic_text}\n[참가자] A = {name_a[:50]}, B = {name_b[:50]}\n"
+    if kanta:
+        header += (
+            "[칸타 규칙] 이 경기는 칸타(카운트다운 타자)다. 욕설은 허용이므로 태도에서 감점하지 않는다. "
+            "과거 언급(아까, 지난번, 예전, 과거 판 등)은 금지이므로 나오면 1회당 태도를 3점 감점한다.\n"
+        )
     if banned_words:
         header += (
             f"[이 서버의 금지어] {', '.join(banned_words)} "
@@ -347,6 +353,7 @@ async def ai_judge(
     name_b: str,
     entries_b: list[Entry],
     banned_words: tuple[str, ...] = (),
+    kanta: bool = False,
 ) -> AIVerdict:
     """AI에게 키배 판정을 맡기고 결과를 돌려준다. 실패하면 AIJudgeError를 올린다."""
     payload = {
@@ -356,7 +363,7 @@ async def ai_judge(
             {
                 "role": "user",
                 "content": build_prompt(
-                    topic, name_a, entries_a, name_b, entries_b, banned_words=banned_words
+                    topic, name_a, entries_a, name_b, entries_b, banned_words=banned_words, kanta=kanta
                 ),
             },
         ],
