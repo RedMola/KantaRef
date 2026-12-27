@@ -87,6 +87,7 @@ AI 호출이 실패하면 규칙 기반 판정으로 자동 대체하고, 결과
 
 | 설정 | 방법 |
 | --- | --- |
+| `AI_TOKEN` | 키 하나만 넣으면 제공자를 자동으로 알아냅니다. Gemini(`AIza...`), OpenRouter(`sk-or-...`), NVIDIA(`nvapi-...`) 키를 지원합니다. 기본 모델은 제공자별 기본값 |
 | `GEMINI_API_KEY` | [Google AI Studio](https://aistudio.google.com/apikey)에서 키를 만들어 넣습니다. 기본 모델 `gemini-flash-latest` |
 | `OPENROUTER_API_KEY` | [OpenRouter](https://openrouter.ai/keys)에서 키를 만들어 넣습니다. 기본 모델 `openrouter/free` |
 | `AI_API_KEY` + `AI_BASE_URL` + `AI_MODEL` | 그 밖의 OpenAI 호환 API (세 변수를 모두 설정) |
@@ -155,7 +156,8 @@ python bot.py
 | `GUILD_ID` | 아니오 | 명령어를 즉시 등록할 서버 ID |
 | `MATCH_MINUTES` | 아니오 | 키배 제한 시간(분), 기본 30 |
 | `DB_PATH` | 아니오 | 전적·설정 SQLite 파일 경로, 기본 `keybae.db` |
+| `AI_TOKEN` | 아니오 | 키 하나로 AI 심판 켜기. 키 앞부분으로 제공자(Gemini·OpenRouter·NVIDIA)를 자동 판별 |
 | `GEMINI_API_KEY` (`GOOGLE_API_KEY`) | 아니오 | Gemini AI 심판 키 |
 | `OPENROUTER_API_KEY` | 아니오 | OpenRouter AI 심판 키 |
 | `AI_API_KEY`, `AI_BASE_URL`, `AI_MODEL` | 아니오 | 그 밖의 OpenAI 호환 API 설정 |
-| `AI_MODEL` | 아니오 | 프리셋(Gemini·OpenRouter)의 기본 모델 덮어쓰기 |
+| `AI_MODEL` | 아니오 | 프리셋(Gemini·OpenRouter·NVIDIA)과 `AI_TOKEN`의 기본 모델 덮어쓰기 |

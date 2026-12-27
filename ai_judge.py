@@ -2,6 +2,7 @@
 
 지원 설정 (환경 변수, 앞에서부터 먼저 찾은 것 하나만 사용):
     AI_API_KEY + AI_BASE_URL + AI_MODEL   - 아무 OpenAI 호환 API
+    AI_TOKEN                              - 키 앞부분으로 제공자를 알아낸다 (Gemini/OpenRouter/NVIDIA)
     GEMINI_API_KEY 또는 GOOGLE_API_KEY    - Google Gemini (OpenAI 호환 엔드포인트)
     OPENROUTER_API_KEY                    - OpenRouter
     AI_MODEL                              - 위 프리셋의 기본 모델을 덮어쓴다
@@ -25,6 +26,12 @@ NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 DEFAULT_GEMINI_MODEL = "gemini-flash-latest"
 DEFAULT_OPENROUTER_MODEL = "openrouter/free"
 DEFAULT_NVIDIA_MODEL = "z-ai/glm-5.3-flash"
+
+PROVIDER_DEFAULTS = {
+    "gemini": (GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL),
+    "openrouter": (OPENROUTER_BASE_URL, DEFAULT_OPENROUTER_MODEL),
+    "nvidia": (NVIDIA_BASE_URL, DEFAULT_NVIDIA_MODEL),
+}
 
 SIDE_KEYS = {
     "logic": "논리력",
@@ -96,6 +103,17 @@ def _env(name: str) -> str:
     return os.getenv(name, "").strip()
 
 
+def detect_provider(api_key: str) -> str | None:
+    """키 앞부분으로 제공자를 알아낸다."""
+    if api_key.startswith("AIza"):
+        return "gemini"
+    if api_key.startswith("sk-or-"):
+        return "openrouter"
+    if api_key.startswith("nvapi-"):
+        return "nvidia"
+    return None
+
+
 def resolve_config() -> AIConfig | None:
     """환경 변수에서 AI 설정을 읽는다. 설정이 없으면 None을 돌려준다."""
     model = _env("AI_MODEL")
@@ -108,14 +126,28 @@ def resolve_config() -> AIConfig | None:
             return None
         return AIConfig("custom", api_key, base_url, model)
 
+    token = _env("AI_TOKEN")
+    if token:
+        provider = detect_provider(token)
+        base_url = _env("AI_BASE_URL").rstrip("/")
+        if provider:
+            default_base, default_model = PROVIDER_DEFAULTS[provider]
+            return AIConfig(provider, token, base_url or default_base, model or default_model)
+        if base_url and model:
+            return AIConfig("custom", token, base_url, model)
+        print("[AI] AI_TOKEN을 쓸 수 없습니다. Gemini는 AIza, OpenRouter는 sk-or-, NVIDIA는 nvapi-로 시작해야 합니다. (직접 지정하려면 AI_BASE_URL과 AI_MODEL도 설정) 규칙 기반으로 동작합니다.")
+        return None
+
     for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
         key = _env(name)
         if key:
-            return AIConfig("gemini", key, GEMINI_BASE_URL, model or DEFAULT_GEMINI_MODEL)
+            base, default_model = PROVIDER_DEFAULTS["gemini"]
+            return AIConfig("gemini", key, base, model or default_model)
 
     key = _env("OPENROUTER_API_KEY")
     if key:
-        return AIConfig("openrouter", key, OPENROUTER_BASE_URL, model or DEFAULT_OPENROUTER_MODEL)
+        base, default_model = PROVIDER_DEFAULTS["openrouter"]
+        return AIConfig("openrouter", key, base, model or default_model)
 
     return None
 

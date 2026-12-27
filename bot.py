@@ -27,16 +27,12 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from ai_judge import (
-    DEFAULT_GEMINI_MODEL,
-    DEFAULT_NVIDIA_MODEL,
-    DEFAULT_OPENROUTER_MODEL,
-    GEMINI_BASE_URL,
-    NVIDIA_BASE_URL,
-    OPENROUTER_BASE_URL,
+    PROVIDER_DEFAULTS,
     AIConfig,
     AISide,
     AIVerdict,
     ai_judge,
+    detect_provider as _detect_provider,
     resolve_config,
 )
 from judge import (
@@ -61,15 +57,10 @@ AI_CONFIG: AIConfig | None = resolve_config()
 
 def _ai_config_for(settings: GuildSettings) -> AIConfig | None:
     """서버 설정 기준으로 쓸 AI 설정을 고른다. 서버 키가 없으면 환경 변수 설정을 쓴다."""
-    if settings.ai_api_key and settings.ai_provider == "gemini":
-        model = settings.ai_model or DEFAULT_GEMINI_MODEL
-        return AIConfig("gemini", settings.ai_api_key, GEMINI_BASE_URL, model)
-    if settings.ai_api_key and settings.ai_provider == "openrouter":
-        model = settings.ai_model or DEFAULT_OPENROUTER_MODEL
-        return AIConfig("openrouter", settings.ai_api_key, OPENROUTER_BASE_URL, model)
-    if settings.ai_api_key and settings.ai_provider == "nvidia":
-        model = settings.ai_model or DEFAULT_NVIDIA_MODEL
-        return AIConfig("nvidia", settings.ai_api_key, NVIDIA_BASE_URL, model)
+    if settings.ai_api_key and settings.ai_provider in PROVIDER_DEFAULTS:
+        base_url, default_model = PROVIDER_DEFAULTS[settings.ai_provider]
+        model = settings.ai_model or default_model
+        return AIConfig(settings.ai_provider, settings.ai_api_key, base_url, model)
     if AI_CONFIG is None:
         return None
     if settings.ai_model:
@@ -79,17 +70,6 @@ def _ai_config_for(settings: GuildSettings) -> AIConfig | None:
 
 def _ai_config_for_guild(guild_id: int) -> AIConfig | None:
     return _ai_config_for(storage().get_settings(guild_id))
-
-
-def _detect_provider(api_key: str) -> str | None:
-    """키 앞부분으로 제공자를 알아낸다."""
-    if api_key.startswith("AIza"):
-        return "gemini"
-    if api_key.startswith("sk-or-"):
-        return "openrouter"
-    if api_key.startswith("nvapi-"):
-        return "nvidia"
-    return None
 
 
 def _match_minutes() -> int:
