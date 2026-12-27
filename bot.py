@@ -1351,6 +1351,7 @@ async def kb_ranking(interaction: discord.Interaction) -> None:
     AI키="AI 심판에 쓸 API 키. Gemini(AIza...), OpenRouter(sk-or-...), NVIDIA(nvapi-...) 키. '없음'이면 지웁니다",
     AI모델="AI 모델 이름 (선택). '없음'이면 기본 모델로 되돌립니다",
 )
+@app_commands.rename(AI키="ai키", AI모델="ai모델")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
 async def kb_settings(
