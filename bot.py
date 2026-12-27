@@ -189,6 +189,8 @@ class Poll:
 # 버튼 뷰는 discord.py가 메시지 id별로 붙잡아 두므로 따로 보관하지 않는다.
 matches: dict[int, Match] = {}
 challenges: dict[int, Challenge] = {}
+# 채널 id -> 봇이 마지막으로 받은 채팅 시각 (/진단에서 쓴다)
+_channel_message_at: dict[int, float] = {}
 
 class KeybaeBot(commands.Bot):
     def __init__(self) -> None:
@@ -1001,8 +1003,8 @@ _PERMISSION_LABELS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _missing_permissions(channel: object) -> list[str]:
-    """봇이 이 채널에서 메시지를 읽고 보내는 데 빠진 권한 이름을 돌려준다."""
+def _channel_permissions(channel: object) -> list[tuple[str, bool]]:
+    """이 채널에서 봇의 권한 상태 목록. (권한 이름, 허용 여부)"""
     guild = getattr(channel, "guild", None)
     me = getattr(guild, "me", None)
     if me is None or not hasattr(channel, "permissions_for"):
@@ -1011,10 +1013,19 @@ def _missing_permissions(channel: object) -> list[str]:
         perms = channel.permissions_for(me)
     except Exception:
         return []
-    missing = [label for attr, label in _PERMISSION_LABELS if not getattr(perms, attr, True)]
-    if isinstance(channel, discord.Thread) and not getattr(perms, "send_messages_in_threads", True):
-        if "메시지 보내기" not in missing:
-            missing.append("스레드에서 메시지 보내기")
+    checks = [(label, bool(getattr(perms, attr, False))) for attr, label in _PERMISSION_LABELS]
+    if isinstance(channel, discord.Thread):
+        checks.append(
+            ("스레드에서 메시지 보내기", bool(getattr(perms, "send_messages_in_threads", False)))
+        )
+    return checks
+
+
+def _missing_permissions(channel: object) -> list[str]:
+    """봇이 이 채널에서 메시지를 읽고 보내는 데 빠진 권한 이름을 돌려준다."""
+    missing = [label for label, ok in _channel_permissions(channel) if not ok]
+    if isinstance(channel, discord.Thread) and "스레드에서 메시지 보내기" in missing and "메시지 보내기" in missing:
+        missing.remove("스레드에서 메시지 보내기")
     return missing
 
 
@@ -1582,7 +1593,8 @@ HELP_SECTIONS: tuple[tuple[str, str], ...] = (
         "📊 기록",
         "`/전적 [유저]` — 승패·승률·발언 타입 통계\n"
         "`/랭킹` — 서버 랭킹 TOP 10\n"
-        "`/기보` — 최근 판결 기록 5판",
+        "`/기보` — 최근 판결 기록 5판\n"
+        "`/진단` — 봇이 이 채널을 읽고 보낼 수 있는지 확인",
     ),
     (
         "⚙️ 설정 (관리자)",
@@ -1605,6 +1617,49 @@ async def kb_help(interaction: discord.Interaction) -> None:
     for name, value in HELP_SECTIONS:
         embed.add_field(name=name, value=value, inline=False)
     embed.set_footer(text="점수는 재미로만 보세요. 자세한 기준은 서버 안내를 참고하세요.")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="진단", description="봇이 이 채널을 읽고 보낼 수 있는지 확인합니다.")
+@app_commands.guild_only()
+async def kb_diag(interaction: discord.Interaction) -> None:
+    channel = interaction.channel
+    checks = _channel_permissions(channel)
+    if checks:
+        perm_text = "\n".join(f"{'✅' if ok else '❌'} {label}" for label, ok in checks)
+    else:
+        perm_text = "확인할 수 없음"
+
+    cid = interaction.channel_id or 0
+    last = _channel_message_at.get(cid)
+    if last is None:
+        read_text = (
+            "❌ 이 채널에서 받은 채팅이 아직 없습니다. "
+            "봇이 채팅을 못 읽고 있으면 채널 보기·읽기 기록 보기 권한을 확인해 주세요. "
+            "채팅을 보낸 뒤 다시 `/진단`을 입력해 보세요."
+        )
+    else:
+        read_text = f"✅ 마지막으로 받은 채팅: <t:{int(last)}:R>"
+
+    match = matches.get(cid)
+    if match is None:
+        match_text = "이 채널에 진행 중인 키배 없음"
+    else:
+        kind = _KIND_LABELS.get(
+            "team" if match.team_battle else match.kind, match.kind
+        )
+        people = []
+        for team in match.teams:
+            for player in team:
+                count = len(match.entries.get(player.id, []))
+                people.append(f"{_shorten(player.display_name, 20)} {count}개")
+        match_text = f"{kind} 진행 중 · 기록된 발언: " + " · ".join(people)
+
+    embed = discord.Embed(title="🩺 봇 진단", color=discord.Color.blurple())
+    embed.add_field(name="이 채널 권한", value=perm_text, inline=False)
+    embed.add_field(name="채팅 수신", value=read_text, inline=False)
+    embed.add_field(name="현재 키배", value=match_text, inline=False)
+    embed.set_footer(text="권한이 막혀 있으면 채널 편집 > 권한에서 봇 역할을 허용해 주세요.")
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
@@ -1759,6 +1814,7 @@ async def on_message(message: discord.Message) -> None:
     if message.author.bot or message.guild is None:
         return
     now = time.time()
+    _channel_message_at[message.channel.id] = now
     match = matches.get(message.channel.id)
     if match is None or match.finished or now < match.record_from or now > match.ends_at:
         return
