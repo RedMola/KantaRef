@@ -18,6 +18,23 @@ class GuildSettings:
     ai_api_key: str = ""  # /설정에서 넣은 서버 전용 AI 키 (없으면 환경 변수 설정 사용)
     ai_provider: str = ""  # "gemini" | "openrouter"
     ai_model: str = ""  # 비우면 제공자 기본 모델
+    match_minutes: int = 0  # 키배 제한 시간(분). 0이면 환경 변수 기본값을 쓴다
+
+
+@dataclass
+class MatchRecord:
+    """판결 기록 한 줄 (/기보에 보여 준다)."""
+
+    recorded_at: float
+    kind: str  # "keybae" | "kanta" | "team"
+    mode: str  # "rules" | "ai"
+    topic: str
+    team_a: str
+    team_b: str
+    winner: str  # "a" | "b" | "tie"
+    score_a: float = 0.0
+    score_b: float = 0.0
+    margin: float = 0.0
 
 
 @dataclass
@@ -72,7 +89,22 @@ class Storage:
                 banned_words TEXT NOT NULL DEFAULT '',
                 ai_api_key TEXT NOT NULL DEFAULT '',
                 ai_provider TEXT NOT NULL DEFAULT '',
-                ai_model TEXT NOT NULL DEFAULT ''
+                ai_model TEXT NOT NULL DEFAULT '',
+                match_minutes INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                recorded_at REAL NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'keybae',
+                mode TEXT NOT NULL DEFAULT 'rules',
+                topic TEXT NOT NULL DEFAULT '',
+                team_a TEXT NOT NULL DEFAULT '',
+                team_b TEXT NOT NULL DEFAULT '',
+                winner TEXT NOT NULL DEFAULT 'tie',
+                score_a REAL NOT NULL DEFAULT 0,
+                score_b REAL NOT NULL DEFAULT 0,
+                margin REAL NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS stats (
                 guild_id INTEGER NOT NULL,
@@ -96,6 +128,10 @@ class Storage:
                 self.conn.execute(
                     f"ALTER TABLE settings ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
                 )
+        if "match_minutes" not in columns:
+            self.conn.execute(
+                "ALTER TABLE settings ADD COLUMN match_minutes INTEGER NOT NULL DEFAULT 0"
+            )
         self.conn.commit()
 
     def close(self) -> None:
@@ -117,6 +153,7 @@ class Storage:
             ai_api_key=str(row["ai_api_key"]),
             ai_provider=str(row["ai_provider"]),
             ai_model=str(row["ai_model"]),
+            match_minutes=int(row["match_minutes"]),
         )
 
     def save_settings(self, guild_id: int, settings: GuildSettings) -> None:
@@ -124,8 +161,8 @@ class Storage:
             """
                             INSERT INTO settings
                 (guild_id, record_channel_id, kanta_minutes, profanity_penalty, banned_words,
-                 ai_api_key, ai_provider, ai_model)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 ai_api_key, ai_provider, ai_model, match_minutes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET
                 record_channel_id = excluded.record_channel_id,
                 kanta_minutes = excluded.kanta_minutes,
@@ -133,7 +170,8 @@ class Storage:
                 banned_words = excluded.banned_words,
                 ai_api_key = excluded.ai_api_key,
                 ai_provider = excluded.ai_provider,
-                ai_model = excluded.ai_model
+                ai_model = excluded.ai_model,
+                match_minutes = excluded.match_minutes
             """,
             (
                 guild_id,
@@ -144,6 +182,7 @@ class Storage:
                 settings.ai_api_key,
                 settings.ai_provider,
                 settings.ai_model,
+                settings.match_minutes,
             ),
         )
         self.conn.commit()
@@ -199,6 +238,52 @@ class Storage:
             (guild_id, user_id),
         ).fetchone()
         return self._row_to_stats(row) if row is not None else None
+
+    # ---------------------------------------------------------------- 기보
+    def record_history(self, guild_id: int, record: MatchRecord) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO history
+                (guild_id, recorded_at, kind, mode, topic, team_a, team_b, winner,
+                 score_a, score_b, margin)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                guild_id,
+                record.recorded_at,
+                record.kind,
+                record.mode,
+                record.topic,
+                record.team_a,
+                record.team_b,
+                record.winner,
+                round(record.score_a, 1),
+                round(record.score_b, 1),
+                round(record.margin, 1),
+            ),
+        )
+        self.conn.commit()
+
+    def recent_history(self, guild_id: int, limit: int = 5) -> list[MatchRecord]:
+        rows = self.conn.execute(
+            "SELECT * FROM history WHERE guild_id = ? ORDER BY id DESC LIMIT ?",
+            (guild_id, limit),
+        ).fetchall()
+        return [
+            MatchRecord(
+                recorded_at=float(row["recorded_at"]),
+                kind=str(row["kind"]),
+                mode=str(row["mode"]),
+                topic=str(row["topic"]),
+                team_a=str(row["team_a"]),
+                team_b=str(row["team_b"]),
+                winner=str(row["winner"]),
+                score_a=float(row["score_a"]),
+                score_b=float(row["score_b"]),
+                margin=float(row["margin"]),
+            )
+            for row in rows
+        ]
 
     def top_stats(self, guild_id: int, limit: int = 10) -> list[tuple[int, UserStats]]:
         rows = self.conn.execute(
