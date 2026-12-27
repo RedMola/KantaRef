@@ -82,8 +82,7 @@ class JudgeRules:
     banned_words: tuple[str, ...] = ()
     profanity_penalty: float = 3.0  # 욕설·금지어 1회당 태도 감점
     allow_profanity: bool = False  # 칸타: 욕설은 허용이라 감점하지 않는다
-    forbid_past: bool = False  # 칸타: 과거 언급 금지 (과거배제)
-    past_penalty: float = 3.0  # 과거 언급 1회당 태도 감점
+    forbid_past: bool = False  # 칸타: 과거 언급 금지 (과거배제). 어기면 실격
 
 
 DEFAULT_RULES = JudgeRules()
@@ -121,6 +120,7 @@ class SideScore:
     best_line: str | None
     notes: list[str] = field(default_factory=list)
     style: StyleReport = field(default_factory=StyleReport)
+    disqualified: bool = False  # 과거 언급 금지 위반으로 실격
 
 
 @dataclass
@@ -162,7 +162,7 @@ def _attack_word_hits(text: str, rules: JudgeRules) -> int:
     return hits
 
 
-def _past_hits(text: str) -> int:
+def past_hits(text: str) -> int:
     """과거 언급 표현 횟수. (칸타 과거배제)"""
     return sum(text.count(word) for word in PAST_WORDS)
 
@@ -299,18 +299,18 @@ def score_side(entries: list[Entry], rules: JudgeRules = DEFAULT_RULES) -> SideS
         rebuttal_hits * 2 + min(reply_count, 3) * 4 + question_count * 0.5,
     )
 
-    # 태도 (20): 감점 방식. 욕설·금지어는 서버 설정 감점 폭을 따르고,
-    # 칸타에서는 욕설 감점 대신 과거 언급을 감점한다.
+    # 태도 (20): 감점 방식. 욕설·금지어는 서버 설정 감점 폭을 따른다.
+    # 칸타에서는 욕설을 감점하지 않고, 과거 언급이 있으면 실격이다.
     profanity_hits = _attack_word_hits(text, rules)
     mocking_hits = sum(text.count(word) for word in MOCKING) + len(LAUGH_RE.findall(text))
-    past_hits = _past_hits(text) if rules.forbid_past else 0
-    manner = max(
-        0.0,
-        CATEGORY_MAX["태도"]
-        - profanity_hits * rules.profanity_penalty
-        - mocking_hits * 1.0
-        - past_hits * rules.past_penalty,
-    )
+    past_count = past_hits(text) if rules.forbid_past else 0
+    if past_count:
+        manner = 0.0
+    else:
+        manner = max(
+            0.0,
+            CATEGORY_MAX["태도"] - profanity_hits * rules.profanity_penalty - mocking_hits * 1.0,
+        )
 
     # 성실도 (10): 발언 수와 글자 수, 같은 말 도배는 감점
     normalized = [re.sub(r"\s+", "", entry.content) for entry in entries if entry.content.strip()]
@@ -337,8 +337,8 @@ def score_side(entries: list[Entry], rules: JudgeRules = DEFAULT_RULES) -> SideS
         notes.append(f"{label} {profanity_hits}회")
     if mocking_hits:
         notes.append(f"비하·조롱 {mocking_hits}회")
-    if past_hits:
-        notes.append(f"과거 언급 {past_hits}회")
+    if past_count:
+        notes.append(f"과거 언급 {past_count}회 (실격)")
     if duplicate_count:
         notes.append(f"같은 말 도배 {duplicate_count}회")
 
@@ -350,10 +350,24 @@ def score_side(entries: list[Entry], rules: JudgeRules = DEFAULT_RULES) -> SideS
         best_line=_best_line(entries, rules),
         notes=notes,
         style=style_report(entries, rules),
+        disqualified=bool(past_count),
     )
 
 
+def disqualification_summary(a_dq: bool, b_dq: bool) -> str:
+    """실격이 있을 때 판정 총평 첫 문장."""
+    if a_dq and b_dq:
+        return "양쪽 모두 과거 언급으로 실격입니다."
+    if a_dq:
+        return "A가 과거 언급으로 실격 처리되어 B가 승리했습니다."
+    if b_dq:
+        return "B가 과거 언급으로 실격 처리되어 A가 승리했습니다."
+    return ""
+
+
 def _summary(winner: Literal["a", "b", "tie"], a: SideScore, b: SideScore, margin: float) -> str:
+    if a.disqualified or b.disqualified:
+        return disqualification_summary(a.disqualified, b.disqualified)
     if winner == "tie":
         return "양쪽 점수가 똑같이 팽팽한 승부였습니다."
     win, lose = (a, b) if winner == "a" else (b, a)
@@ -384,8 +398,16 @@ def judge(
     a = score_side(entries_a, rules)
     b = score_side(entries_b, rules)
     diff = a.total - b.total
-    if abs(diff) < 0.05:
-        winner: Literal["a", "b", "tie"] = "tie"
+    if a.disqualified or b.disqualified:
+        # 과거 언급 금지(과거배제) 위반: 점수와 상관없이 실격 처리한다.
+        if a.disqualified and b.disqualified:
+            winner: Literal["a", "b", "tie"] = "tie"
+        elif a.disqualified:
+            winner = "b"
+        else:
+            winner = "a"
+    elif abs(diff) < 0.05:
+        winner = "tie"
     elif diff > 0:
         winner = "a"
     else:

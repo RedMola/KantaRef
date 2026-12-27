@@ -44,7 +44,9 @@ from judge import (
     SideScore,
     StyleReport,
     Verdict,
+    disqualification_summary,
     judge,
+    past_hits,
     score_side,
     style_report,
 )
@@ -137,6 +139,7 @@ class Match:
     timer: asyncio.Task[None] | None = None
     panel: discord.Message | None = None  # 칸타 카운트다운·시작 안내 메시지
     fallback_warned: bool = False  # 채널 권한 부족 안내를 이미 찍었는지
+    fallback: Callable[..., Awaitable[object]] | None = None  # 채널에 직접 못 보낼 때 대신 보낼 응답
 
     def __post_init__(self) -> None:
         if not self.record_from:
@@ -317,7 +320,7 @@ def _challenge_embed(challenge: Challenge) -> discord.Embed:
         rule = (
             f"{challenge.opponent.mention}이(가) **수락**을 누르면 3-2-1 카운트다운 뒤 시작합니다. "
             "시간이 끝나면 자동으로 판정합니다.\n"
-            "**칸타 규칙:** 욕설은 허용(감점 없음) · 과거 언급은 금지(어기면 태도 감점)"
+            "**칸타 규칙:** 욕설은 허용(감점 없음) · 과거 언급은 금지(어기면 즉시 실격)"
         )
         color = discord.Color.blurple()
     else:
@@ -424,7 +427,7 @@ def _kanta_start_embed(match: Match, minutes: int) -> discord.Embed:
             f"**주제:** {topic}\n\n"
             f"지금부터 **{minutes}분** 동안 타자를 칩니다. 시간이 끝나면 봇이 **컷!**을 외치고 바로 판정합니다.\n"
             "끝나기 전에는 `/판결`로 판정할 수 없습니다.\n\n"
-            "**칸타 규칙:** 욕설은 허용(감점 없음) · 과거 언급(아까, 지난번, 예전 등)은 금지(어기면 태도 감점)"
+            "**칸타 규칙:** 욕설은 허용(감점 없음) · 과거 언급(아까, 지난번, 예전 등)은 금지(어기면 즉시 실격)"
         ),
         color=discord.Color.green(),
     )
@@ -461,7 +464,11 @@ def _style_summary(style: StyleReport) -> str:
 def _side_field_value(side: SideScore, ai_side: AISide | None = None) -> str:
     c = ai_side.categories if ai_side is not None else side.categories
     total = ai_side.total if ai_side is not None else side.total
-    lines = [
+    lines: list[str] = []
+    if side.disqualified:
+        lines.append("🚫 **실격** — 과거 언급 금지 위반")
+        lines.append("")
+    lines += [
         f"🧠 논리력 **{c['논리력']:.1f}**/{CATEGORY_MAX['논리력']}",
         f"📎 근거력 **{c['근거력']:.1f}**/{CATEGORY_MAX['근거력']}",
         f"🔁 반박력 **{c['반박력']:.1f}**/{CATEGORY_MAX['반박력']}",
@@ -610,6 +617,8 @@ def _status_embed(match: Match) -> discord.Embed:
     for side in (0, 1):
         score = score_side(match.side_entries(side), rules)
         lines = [f"발언 **{score.message_count}개** · 현재 규칙 점수 **{score.total:.1f}점**"]
+        if score.disqualified:
+            lines.insert(0, "🚫 과거 언급으로 실격 상태")
         if score.message_count:
             st = score.style
             lines.append(f"🔎 타입: {_style_summary(st)}")
@@ -837,6 +846,17 @@ async def _judge_match(match: Match) -> tuple[Verdict, AIVerdict | None, bool]:
     except Exception as exc:  # AIJudgeError를 포함해 어떤 실패든 규칙 기반으로 대체
         print(f"[AI] 판정에 실패해 규칙 기반으로 대체합니다: {exc}")
         return verdict, None, True
+    if rules.forbid_past and (verdict.a.disqualified or verdict.b.disqualified):
+        # 과거 언급으로 실격이면 AI 점수와 상관없이 실격자를 패배로 처리한다.
+        if verdict.a.disqualified and verdict.b.disqualified:
+            ai.winner = "tie"
+        elif verdict.a.disqualified:
+            ai.winner = "b"
+        else:
+            ai.winner = "a"
+        note = disqualification_summary(verdict.a.disqualified, verdict.b.disqualified)
+        if note:
+            ai.summary = f"{note} {ai.summary}".strip()[:800]
     return verdict, ai, False
 
 
@@ -1133,6 +1153,28 @@ async def _auto_finish(
             _retire(match)
 
 
+async def _disqualify_match(match: Match, culprit: Player) -> None:
+    """칸타에서 과거 언급이 나오면 그 참가자를 즉시 실격 처리하고 판정한다."""
+    if match.finished:
+        return
+    _finish(match)
+    name = discord.utils.escape_markdown(culprit.display_name)
+    try:
+        await _send_message(
+            match,
+            f"🚫 **{name}**님이 과거 언급을 해서 실격되었습니다! 칸타를 즉시 종료합니다.",
+            fallback=match.fallback,
+        )
+        await _conclude(
+            match,
+            "",
+            "⏰ 칸타가 종료되었습니다. 기록된 발언이 없어 판정하지 않습니다.",
+            match.fallback,
+        )
+    except Exception:
+        traceback.print_exc()
+
+
 async def _run_kanta(
     match: Match,
     panel: discord.Message,
@@ -1200,6 +1242,7 @@ async def _begin_from_challenge(challenge: Challenge, interaction: discord.Inter
             kind="kanta",
             record_from=start_at,
             duration_minutes=minutes,
+            fallback=fallback,
         )
         matches[channel.id] = match
         try:
@@ -1219,6 +1262,7 @@ async def _begin_from_challenge(challenge: Challenge, interaction: discord.Inter
         topic=challenge.topic,
         started_at=now,
         ends_at=now + _match_minutes_for(_guild_id_of(channel)) * 60,
+        fallback=fallback,
     )
     matches[channel.id] = match
     try:
@@ -1387,6 +1431,7 @@ async def team_start(
         started_at=now,
         ends_at=now + _match_minutes_for(interaction.guild_id or 0) * 60,
         team_battle=True,
+        fallback=_followup_sender(interaction),
     )
     matches[channel.id] = match
     try:
@@ -1577,7 +1622,8 @@ HELP_SECTIONS: tuple[tuple[str, str], ...] = (
     ),
     (
         "🔢 칸타",
-        "`/칸타 상대 [주제] [시간]` — 수락하면 3-2-1 카운트다운 뒤 시작하고, 시간(1~10분)이 끝나면 자동으로 판정합니다.",
+        "`/칸타 상대 [주제] [시간]` — 수락하면 3-2-1 카운트다운 뒤 시작하고, 시간(1~10분)이 끝나면 자동으로 판정합니다. "
+        "칸타에서는 욕설이 허용이고, 과거 언급은 즉시 실격입니다.",
     ),
     (
         "👥 팀전",
@@ -1852,6 +1898,8 @@ async def on_message(message: discord.Message) -> None:
             at=now,
         )
     )
+    if match.kind == "kanta" and past_hits(content) > 0:
+        await _disqualify_match(match, message.author)
 
 
 def main() -> None:
