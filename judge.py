@@ -25,6 +25,14 @@ JANGAE_CATEGORY_MAX: dict[str, int] = {
     "성실도": 10,
 }
 
+# 근성타 전용 채점 항목: 정해진 시간 동안 마지막까지 버텼는지를 본다.
+GEUNSEONG_CATEGORY_MAX: dict[str, int] = {
+    "지속력": 40,
+    "물량": 30,
+    "꾸준함": 20,
+    "성실도": 10,
+}
+
 # 논리 전개를 보여 주는 연결어와 구조 표시
 LOGIC_WORDS = (
     "그래서", "따라서", "그러므로", "그러니", "왜냐하면", "때문", "이유는", "근거는",
@@ -92,6 +100,9 @@ class JudgeRules:
     allow_profanity: bool = False  # 칸타·장애타: 욕설은 허용이라 감점하지 않는다
     forbid_past: bool = False  # 칸타: 과거 언급 금지 (과거배제). 어기면 실격
     jangae: bool = False  # 장애타: 욕설 실력(욕설력·화력·독창성·성실도)으로 채점
+    geunseong: bool = False  # 근성타: 마지막까지 버틴 정도(지속력·물량·꾸준함·성실도)로 채점
+    window_start: float = 0.0  # 근성타 진행 시작 시각 (지속력·꾸준함 계산용)
+    window_end: float = 0.0  # 근성타 마감 시각
 
 
 DEFAULT_RULES = JudgeRules()
@@ -330,8 +341,74 @@ def _score_jangae(entries: list[Entry], rules: JudgeRules) -> SideScore:
     )
 
 
+def _score_geunseong(entries: list[Entry], rules: JudgeRules) -> SideScore:
+    """근성타 채점: 정해진 시간 동안 마지막까지 말을 이어 갔는지 본다."""
+    if not entries:
+        score = _empty_score()
+        score.categories = {name: 0.0 for name in GEUNSEONG_CATEGORY_MAX}
+        return score
+
+    text = "\n".join(entry.content for entry in entries if entry.content)
+    char_count = len(re.sub(r"\s", "", text))
+    message_count = len(entries)
+    window = rules.window_end - rules.window_start if rules.window_end > rules.window_start else 0.0
+
+    if window > 0:
+        # 시작부터 마지막 발언까지 버틴 비율
+        times = [min(max(entry.at, rules.window_start), rules.window_end) for entry in entries]
+        held = min(max(max(times) - rules.window_start, 0.0), window)
+        endurance = min(
+            GEUNSEONG_CATEGORY_MAX["지속력"], held / window * GEUNSEONG_CATEGORY_MAX["지속력"]
+        )
+        # 진행 시간을 4구간으로 나눠 발언이 있는 구간 수를 센다
+        covered = {min(int((at - rules.window_start) / window * 4), 3) for at in times}
+        steadiness = len(covered) / 4 * GEUNSEONG_CATEGORY_MAX["꾸준함"]
+    else:
+        # 시간 정보가 없으면 발언 수로 대신한다
+        endurance = min(GEUNSEONG_CATEGORY_MAX["지속력"], message_count * 4.0)
+        steadiness = min(GEUNSEONG_CATEGORY_MAX["꾸준함"], message_count * 4.0)
+
+    volume = min(GEUNSEONG_CATEGORY_MAX["물량"], message_count * 1.2 + char_count / 100)
+
+    normalized = [re.sub(r"\s+", "", entry.content) for entry in entries if entry.content.strip()]
+    duplicate_count = len(normalized) - len(set(normalized))
+    sincerity = max(
+        0.0,
+        min(GEUNSEONG_CATEGORY_MAX["성실도"], message_count * 1.2 + char_count / 120) - duplicate_count * 1.0,
+    )
+
+    categories = {
+        "지속력": round(endurance, 1),
+        "물량": round(volume, 1),
+        "꾸준함": round(steadiness, 1),
+        "성실도": round(sincerity, 1),
+    }
+
+    best_line: str | None = None
+    best_rank = (-1, -1.0)
+    for entry in entries:
+        content = entry.content.strip()
+        if not content:
+            continue
+        rank = (len(content), entry.at)
+        if rank > best_rank:
+            best_rank = rank
+            best_line = content
+
+    return SideScore(
+        categories=categories,
+        total=round(sum(categories.values()), 1),
+        message_count=message_count,
+        char_count=char_count,
+        best_line=best_line,
+        style=style_report(entries, rules),
+    )
+
+
 def score_side(entries: list[Entry], rules: JudgeRules = DEFAULT_RULES) -> SideScore:
     """발언 목록 하나를 채점한다. (판정과 현황 표시에 함께 쓴다)"""
+    if rules.geunseong:
+        return _score_geunseong(entries, rules)
     if rules.jangae:
         return _score_jangae(entries, rules)
     if not entries:
