@@ -8,12 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_DB_PATH = "keybae.db"
-DEFAULT_POINTS = 1000  # 가상 포인트 첫 지급액
+KST_OFFSET = 9 * 3600  # 한국 시간은 UTC보다 9시간 빠르다
 
 
 def current_season(ts: float | None = None) -> str:
     """시즌 이름 (KST 기준 연-월)."""
-    return time.strftime("%Y-%m", time.localtime(ts if ts is not None else time.time()))
+    stamp = (ts if ts is not None else time.time()) + KST_OFFSET
+    return time.strftime("%Y-%m", time.gmtime(stamp))
 
 
 @dataclass
@@ -81,22 +82,6 @@ class UserStats:
     @property
     def avg_score(self) -> float:
         return (self.total_score / self.rounds) if self.rounds else 0.0
-
-
-@dataclass
-class Reservation:
-    """예약 도전장 한 건."""
-
-    id: int
-    guild_id: int
-    channel_id: int
-    challenger_id: int
-    challenger_name: str
-    opponent_id: int
-    opponent_name: str
-    topic: str
-    at: float  # 도전장을 보낼 시각 (unix time)
-    created_at: float = 0.0
 
 
 class Storage:
@@ -170,12 +155,6 @@ class Storage:
                 total_score REAL NOT NULL DEFAULT 0,
                 PRIMARY KEY (guild_id, season, user_id)
             );
-            CREATE TABLE IF NOT EXISTS points (
-                guild_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                balance INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (guild_id, user_id)
-            );
             CREATE TABLE IF NOT EXISTS active_matches (
                 channel_id INTEGER PRIMARY KEY,
                 data TEXT NOT NULL DEFAULT ''
@@ -183,18 +162,7 @@ class Storage:
             CREATE TABLE IF NOT EXISTS verdicts (
                 message_id INTEGER PRIMARY KEY,
                 channel_id INTEGER NOT NULL,
-                data TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS reservations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id INTEGER NOT NULL,
-                channel_id INTEGER NOT NULL,
-                challenger_id INTEGER NOT NULL,
-                challenger_name TEXT NOT NULL DEFAULT '',
-                opponent_id INTEGER NOT NULL,
-                opponent_name TEXT NOT NULL DEFAULT '',
-                topic TEXT NOT NULL DEFAULT '',
-                at REAL NOT NULL,
+                data TEXT NOT NULL DEFAULT '',
                 created_at REAL NOT NULL DEFAULT 0
             );
             """
@@ -239,6 +207,16 @@ class Storage:
                 self.conn.execute(
                     f"ALTER TABLE stats ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
                 )
+
+        verdict_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(verdicts)")}
+        if "created_at" not in verdict_columns:
+            self.conn.execute(
+                "ALTER TABLE verdicts ADD COLUMN created_at REAL NOT NULL DEFAULT 0"
+            )
+            # 예전 버전이 남긴 행은 지금 시각을 기준으로 정리되게 한다.
+            self.conn.execute(
+                "UPDATE verdicts SET created_at = ? WHERE created_at = 0", (time.time(),)
+            )
         self.conn.commit()
 
     def close(self) -> None:
@@ -510,26 +488,6 @@ class Storage:
         self.conn.commit()
         return int(cursor.rowcount or 0)
 
-    # ---------------------------------------------------------------- 포인트
-    def get_points(self, guild_id: int, user_id: int) -> int:
-        row = self.conn.execute(
-            "SELECT balance FROM points WHERE guild_id = ? AND user_id = ?",
-            (guild_id, user_id),
-        ).fetchone()
-        return int(row["balance"]) if row is not None else DEFAULT_POINTS
-
-    def add_points(self, guild_id: int, user_id: int, delta: int) -> int:
-        balance = max(0, self.get_points(guild_id, user_id) + int(delta))
-        self.conn.execute(
-            """
-            INSERT INTO points (guild_id, user_id, balance) VALUES (?, ?, ?)
-            ON CONFLICT(guild_id, user_id) DO UPDATE SET balance = excluded.balance
-            """,
-            (guild_id, user_id, balance),
-        )
-        self.conn.commit()
-        return balance
-
     # ---------------------------------------------------------------- 진행 상태
     def save_active_match(self, channel_id: int, data: str) -> None:
         self.conn.execute(
@@ -549,13 +507,24 @@ class Storage:
         rows = self.conn.execute("SELECT channel_id, data FROM active_matches").fetchall()
         return [(row["channel_id"], row["data"]) for row in rows]
 
-    def save_verdict(self, message_id: int, channel_id: int, data: str) -> None:
+    def save_verdict(
+        self, message_id: int, channel_id: int, data: str, created_at: float | None = None
+    ) -> None:
         self.conn.execute(
             """
-            INSERT INTO verdicts (message_id, channel_id, data) VALUES (?, ?, ?)
-            ON CONFLICT(message_id) DO UPDATE SET data = excluded.data, channel_id = excluded.channel_id
+            INSERT INTO verdicts (message_id, channel_id, data, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(message_id) DO UPDATE SET
+                data = excluded.data,
+                channel_id = excluded.channel_id,
+                created_at = excluded.created_at
             """,
-            (message_id, channel_id, data),
+            (
+                message_id,
+                channel_id,
+                data,
+                time.time() if created_at is None else created_at,
+            ),
         )
         self.conn.commit()
 
@@ -567,80 +536,10 @@ class Storage:
         rows = self.conn.execute("SELECT message_id, channel_id, data FROM verdicts").fetchall()
         return [(row["message_id"], row["channel_id"], row["data"]) for row in rows]
 
-    # ---------------------------------------------------------------- 예약
-    def add_reservation(
-        self,
-        guild_id: int,
-        channel_id: int,
-        challenger_id: int,
-        challenger_name: str,
-        opponent_id: int,
-        opponent_name: str,
-        topic: str,
-        at: float,
-    ) -> int:
+    def prune_verdicts(self, cutoff: float) -> int:
+        """마지막 저장 시각이 cutoff보다 오래된 판정 버튼 상태를 지운다."""
         cursor = self.conn.execute(
-            """
-            INSERT INTO reservations
-                (guild_id, channel_id, challenger_id, challenger_name, opponent_id,
-                 opponent_name, topic, at, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                guild_id,
-                channel_id,
-                challenger_id,
-                challenger_name,
-                opponent_id,
-                opponent_name,
-                topic,
-                at,
-                time.time(),
-            ),
+            "DELETE FROM verdicts WHERE created_at > 0 AND created_at < ?", (cutoff,)
         )
         self.conn.commit()
-        return int(cursor.lastrowid or 0)
-
-    @staticmethod
-    def _row_to_reservation(row: sqlite3.Row) -> Reservation:
-        return Reservation(
-            id=int(row["id"]),
-            guild_id=int(row["guild_id"]),
-            channel_id=int(row["channel_id"]),
-            challenger_id=int(row["challenger_id"]),
-            challenger_name=str(row["challenger_name"]),
-            opponent_id=int(row["opponent_id"]),
-            opponent_name=str(row["opponent_name"]),
-            topic=str(row["topic"]),
-            at=float(row["at"]),
-            created_at=float(row["created_at"]),
-        )
-
-    def get_reservation(self, reservation_id: int) -> Reservation | None:
-        row = self.conn.execute(
-            "SELECT * FROM reservations WHERE id = ?", (reservation_id,)
-        ).fetchone()
-        return self._row_to_reservation(row) if row is not None else None
-
-    def list_reservations(
-        self, guild_id: int | None = None, channel_id: int | None = None
-    ) -> list[Reservation]:
-        query = "SELECT * FROM reservations"
-        clauses: list[str] = []
-        params: list[int] = []
-        if guild_id is not None:
-            clauses.append("guild_id = ?")
-            params.append(guild_id)
-        if channel_id is not None:
-            clauses.append("channel_id = ?")
-            params.append(channel_id)
-        if clauses:
-            query += " WHERE " + " AND ".join(clauses)
-        query += " ORDER BY at ASC, id ASC"
-        rows = self.conn.execute(query, params).fetchall()
-        return [self._row_to_reservation(row) for row in rows]
-
-    def delete_reservation(self, reservation_id: int) -> bool:
-        cursor = self.conn.execute("DELETE FROM reservations WHERE id = ?", (reservation_id,))
-        self.conn.commit()
-        return bool(cursor.rowcount)
+        return int(cursor.rowcount or 0)

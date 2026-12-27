@@ -8,7 +8,7 @@
     /팀전 상대1 [상대2] [상대3] [팀원1] [팀원2] [주제] - 팀전 키배 바로 시작 (최대 3:3)
     /판결                      - 키배를 끝내고 판정
     /속도전 상대 [주제]         - 60초·1인 1발언 속도전 도전장
-    /키배취소                  - 키배·칸타·도전장 취소
+    /키배취소                  - 키배·칸타·장애타·근성타·속도전·도전장 취소
     /기권                      - 진행 중인 경기에서 기권 (상대 승리)
     /현황                      - 진행 중인 키배·도전장 상태
     /전적 [유저]               - 전적·연승·업적·타입 누적 통계
@@ -16,11 +16,6 @@
     /시즌초기화                - 이번 달 시즌 전적 지우기 (관리자)
     /기보 [번호]               - 최근 판결 기록 또는 한 판 상세 보기
     /주제                      - 랜덤 주제 하나
-    /포인트 [유저]             - 가상 포인트 잔액
-    /베팅 선택 금액             - 진행 중인 경기 승자에 포인트 걸기
-    /토너먼트 [시간]            - 참가 신청을 받아 토너먼트 개최
-    /예약 상대 시간 [주제]      - 예약 도전장 (KST HH:MM)
-    /예약목록 /예약취소 번호     - 예약 확인·취소
     /키배강제종료 [사유] [유저]  - 경기·도전장 강제 종료 (관리자)
     /도움말                    - 명령어와 사용법
     /설정 ...                  - 서버 설정 (관리자 전용)
@@ -66,11 +61,9 @@ from judge import (
     style_report,
 )
 from storage import (
-    DEFAULT_POINTS,
     GuildSettings,
     MatchRecord,
     PlayerResult,
-    Reservation,
     Storage,
     UserStats,
     current_season,
@@ -154,7 +147,8 @@ SPEED_SECONDS = 60  # 속도전 진행 시간
 SPEED_CHAR_LIMIT = 300  # 속도전 발언당 글자 제한
 TONE_CHOICES = ("진지", "해설가", "냉정")  # AI 심판 말투 (/설정 ai말투)
 KST = timezone(timedelta(hours=9))
-MAX_TOURNAMENT_PLAYERS = 8
+VERDICT_TTL = 7 * 24 * 3600  # 판정 버튼 상태를 남겨 두는 시간(초)
+STALE_MATCH_GRACE = 3600  # 마감된 지 이만큼 지난 경기 상태는 복구하지 않고 지운다
 RANDOM_TOPIC_ALIASES = ("랜덤", "아무거나", "랜덤 주제", "랜덤주제", "random")
 TOPICS: tuple[str, ...] = (
     "민초는 음식인가",
@@ -254,13 +248,8 @@ class Match:
     panel: discord.Message | None = None  # 칸타 카운트다운·시작 안내 메시지
     fallback_warned: bool = False  # 채널 권한 부족 안내를 이미 찍었는지
     fallback: Callable[..., Awaitable[object]] | None = None  # 채널에 직접 못 보낼 때 대신 보낼 응답
-    round_label: str = ""  # 토너먼트 경기 이름 (판정 제목에 쓴다)
-    tournament: "Tournament | None" = None  # 토너먼트 경기면 토너먼트 객체
     votes: dict[int, int] = field(default_factory=dict)  # 관전자 예측 투표: user_id -> 0/1
     prediction_message_id: int | None = None  # 관전자 예측 투표 메시지 id
-    bets: dict[int, tuple[int, int]] = field(default_factory=dict)  # user_id -> (side, 금액)
-    bet_names: dict[int, str] = field(default_factory=dict)  # user_id -> 표시 이름
-    result_future: asyncio.Future[str | None] | None = None  # 토너먼트 결과 대기
 
     def __post_init__(self) -> None:
         if not self.record_from:
@@ -309,27 +298,10 @@ class Poll:
     votes: dict[int, int] = field(default_factory=dict)  # user_id -> 0 또는 1
 
 
-@dataclass
-class Tournament:
-    """토너먼트 진행 상태 (메모리에만 둔다. 봇을 재시작하면 끝난다)."""
-
-    channel: discord.TextChannel | discord.Thread
-    host: Player
-    minutes: int
-    players: list[Player] = field(default_factory=list)
-    message: discord.Message | None = None
-    started: bool = False
-    cancelled: bool = False
-    champion: Player | None = None
-
-
-# 채널 id -> 진행 중인 키배 / 대기 중인 도전장.
+# 채널 id -> 진행 중인 키배 / 대기 중인 도전장. 한 채널에는 둘 중 하나만 둔다.
 # 버튼 뷰는 discord.py가 메시지 id별로 붙잡아 두므로 따로 보관하지 않는다.
 matches: dict[int, Match] = {}
 challenges: dict[int, Challenge] = {}
-tournaments: dict[int, Tournament] = {}
-# 예약 id -> 예약 도전장을 보내는 타이머 작업
-_reservation_tasks: dict[int, asyncio.Task[None]] = {}
 # 채널 id -> 봇이 마지막으로 받은 채팅 시각 (/진단에서 쓴다)
 _channel_message_at: dict[int, float] = {}
 _state_restored = False  # 재시작 복구를 한 번만 한다
@@ -753,8 +725,6 @@ def _verdict_embed(
         description += f"\n{extra_note}"
 
     kind_label = _KIND_LABELS.get(match.kind, "키배")
-    if match.round_label:
-        kind_label = match.round_label
     title = f"⚖️ {kind_label} 판결 · 🤖 AI 심판" if ai is not None else f"⚖️ {kind_label} 판결"
     is_jangae = match.kind == "jangae"
     embed = discord.Embed(
@@ -1183,7 +1153,6 @@ def _match_snapshot(match: Match) -> dict:
         "kind": match.kind,
         "topic": match.topic,
         "team_battle": match.team_battle,
-        "round_label": match.round_label,
         "started_at": match.started_at,
         "ends_at": match.ends_at,
         "record_from": match.record_from,
@@ -1194,16 +1163,12 @@ def _match_snapshot(match: Match) -> dict:
             for uid, items in match.entries.items()
         ],
         "votes": [[uid, side] for uid, side in match.votes.items()],
-        "bets": [[uid, side, amount] for uid, (side, amount) in match.bets.items()],
-        "bet_names": [[uid, name] for uid, name in match.bet_names.items()],
         "prediction_message_id": match.prediction_message_id,
     }
 
 
 def _save_match_state(match: Match) -> None:
-    """진행 중인 경기를 DB에 저장한다. 끝난 경기는 지운다. (토너먼트 경기는 저장 안 함)"""
-    if match.tournament is not None:
-        return
+    """진행 중인 경기를 DB에 저장한다. 끝난 경기는 지운다."""
     try:
         if match.finished:
             storage().delete_active_match(match.channel.id)
@@ -1230,13 +1195,6 @@ def _verdict_snapshot(poll: Poll, match: Match) -> dict:
             "teams": [[_player_brief(p) for p in team] for team in match.teams],
         },
     }
-
-
-def _resolve_result(match: Match, winner: str | None) -> None:
-    """토너먼트 경기 결과를 기다리는 곳에 알린다."""
-    future = match.result_future
-    if future is not None and not future.done():
-        future.set_result(winner)
 
 
 def _restore_player(guild: object, brief: dict) -> Player:
@@ -1269,7 +1227,6 @@ def _match_from_snapshot(data: dict, channel: object) -> Match:
         team_battle=bool(data.get("team_battle")),
         record_from=float(data.get("record_from") or 0.0),
         duration_minutes=int(data.get("duration_minutes") or 0),
-        round_label=str(data.get("round_label") or ""),
         prediction_message_id=data.get("prediction_message_id"),
     )
     for uid, items in data.get("entries", []):
@@ -1284,11 +1241,6 @@ def _match_from_snapshot(data: dict, channel: object) -> Match:
                 for content, attachments, replied, at in items
             ]
     match.votes = {int(uid): int(side) for uid, side in data.get("votes", [])}
-    match.bets = {
-        int(uid): (int(side), int(amount))
-        for uid, side, amount in data.get("bets", [])
-    }
-    match.bet_names = {int(uid): str(name) for uid, name in data.get("bet_names", [])}
     return match
 
 
@@ -1412,57 +1364,6 @@ def _apply_vote_bonus(
     return f"🗳️ 관전자 예측: 🅰️ {votes_a}표 · 🅱️ {votes_b}표 → {letter}에 +{add:g}점"
 
 
-def _refund_bets(match: Match) -> str:
-    """경기가 취소·강제 종료되면 판돈을 돌려준다."""
-    guild_id = _guild_id_of(match.channel)
-    if not match.bets or not guild_id:
-        match.bets = {}
-        return ""
-    lines: list[str] = []
-    for uid, (_side, amount) in match.bets.items():
-        try:
-            storage().add_points(guild_id, uid, amount)
-        except Exception:
-            traceback.print_exc()
-        name = _shorten(match.bet_names.get(uid, str(uid)), 30)
-        lines.append(f"{name} +{amount}P")
-    match.bets = {}
-    return "🎲 베팅 포인트 환불: " + ", ".join(lines[:15])
-
-
-def _settle_bets(match: Match, winner: str) -> str:
-    """판정이 나면 베팅 결과를 정산한다. (맞히면 2배, 무승부는 환불)"""
-    guild_id = _guild_id_of(match.channel)
-    if not match.bets or not guild_id:
-        match.bets = {}
-        return ""
-    lines: list[str] = []
-    if winner == "tie":
-        for uid, (_side, amount) in match.bets.items():
-            try:
-                storage().add_points(guild_id, uid, amount)
-            except Exception:
-                traceback.print_exc()
-            name = _shorten(match.bet_names.get(uid, str(uid)), 30)
-            lines.append(f"{name} +{amount}P 환불")
-        head = "🎲 무승부라 베팅 포인트를 모두 환불했습니다."
-    else:
-        win_side = 0 if winner == "a" else 1
-        for uid, (side, amount) in match.bets.items():
-            name = _shorten(match.bet_names.get(uid, str(uid)), 30)
-            if side == win_side:
-                try:
-                    storage().add_points(guild_id, uid, amount * 2)
-                except Exception:
-                    traceback.print_exc()
-                lines.append(f"🏆 {name} +{amount}P (2배 정산)")
-            else:
-                lines.append(f"💀 {name} -{amount}P")
-        head = "🎲 베팅 결과"
-    match.bets = {}
-    return head + "\n" + "\n".join(lines[:20])
-
-
 def _match_sender(
     match: Match, fallback: Callable[..., Awaitable[object]] | None = None
 ) -> Callable[..., Awaitable[object]]:
@@ -1518,13 +1419,6 @@ async def _publish_verdict(
     _record_stats(match, verdict, ai)
     _record_history(match, verdict, ai, extra_note)
     await _send_to_record_channel(match, embed)
-    settle_text = _settle_bets(match, final_winner)
-    if settle_text:
-        try:
-            await send(content=settle_text)
-        except Exception:
-            traceback.print_exc()
-    _resolve_result(match, final_winner)
     message_id = getattr(sent, "id", None)
     if message_id is not None:
         try:
@@ -1566,7 +1460,6 @@ def _record_history(
             "summary": (ai.summary if ai is not None else verdict.summary)[:800],
             "highlight": (ai.highlight if ai is not None else "")[:300],
             "note": extra_note[:400],
-            "round_label": match.round_label,
             "a": _side_history_detail(verdict.a, ai.a if ai is not None else None),
             "b": _side_history_detail(verdict.b, ai.b if ai is not None else None),
         },
@@ -1699,7 +1592,6 @@ async def _conclude(
     entries_b = match.side_entries(1)
     if not entries_a and not entries_b:
         await _send_message(match, empty_text, fallback=fallback)
-        _resolve_result(match, None)
         return None
     if cut_text:
         await _send_message(match, cut_text, fallback=fallback)
@@ -1882,455 +1774,21 @@ async def _resume_match(match: Match) -> None:
             _retire(match)
 
 
-def _tournament_embed(t: Tournament) -> discord.Embed:
-    lines = [
-        f"**주최:** {t.host.mention}",
-        f"**방식:** 칸타 · {t.minutes}분 · 과거 언급 실격",
-        f"**인원:** {len(t.players)}/{MAX_TOURNAMENT_PLAYERS}",
-        "",
-    ]
-    if t.players:
-        lines.append("**참가자**")
-        for index, player in enumerate(t.players, 1):
-            lines.append(f"{index}. {_shorten(player.display_name, 30)}")
-    else:
-        lines.append("아직 참가자가 없습니다.")
-    lines.append("")
-    lines.append("🙋 **참가**로 신청하고, 주최자가 ▶️ **시작**을 누르면 대진표가 만들어집니다. (2~8명, 싱글 토너먼트)")
-    return discord.Embed(
-        title="🏟️ 토너먼트 참가 신청",
-        description="\n".join(lines),
-        color=discord.Color.blurple(),
-    )
-
-
-def _tournament_started_embed(t: Tournament) -> discord.Embed:
-    names = ", ".join(_shorten(player.display_name, 20) for player in t.players)
-    return discord.Embed(
-        title="🏟️ 토너먼트 시작!",
-        description=(
-            f"**참가자:** {names}\n\n"
-            f"곧 1라운드가 시작됩니다. 경기는 칸타 규칙({t.minutes}분)으로 진행하고, "
-            "비긴 경기는 다시 겨룹니다."
-        ),
-        color=discord.Color.green(),
-    )
-
-
-def _tournament_cancelled_embed() -> discord.Embed:
-    return discord.Embed(
-        title="🛑 토너먼트 취소됨",
-        description="토너먼트가 취소되었습니다.",
-        color=discord.Color.dark_gray(),
-    )
-
-
-def _t_pair(players: list[Player]) -> list[tuple[Player | None, Player | None]]:
-    """참가자 목록을 대진표 한 라운드로 묶는다. 부족한 자리는 부전승(None)."""
-    size = 1
-    while size < len(players):
-        size *= 2
-    seeded: list[Player | None] = list(players) + [None] * (size - len(players))
-    return [(seeded[i], seeded[i + 1]) for i in range(0, size, 2)]
-
-
-def _cancel_tournament(t: Tournament) -> None:
-    t.cancelled = True
-    if tournaments.get(t.channel.id) is t:
-        tournaments.pop(t.channel.id, None)
-    match = matches.get(t.channel.id)
-    if match is not None and match.tournament is t:
-        _finish(match)
-        _refund_bets(match)
-        _resolve_result(match, None)
-
-
-class TournamentView(discord.ui.View):
-    """토너먼트 참가 신청·시작·취소 버튼."""
-
-    def __init__(self, t: Tournament) -> None:
-        super().__init__(timeout=None)
-        self.tournament = t
-        self.join_button = discord.ui.Button(
-            label="참가", emoji="🙋", style=discord.ButtonStyle.success
-        )
-        self.leave_button = discord.ui.Button(
-            label="나가기", emoji="🚪", style=discord.ButtonStyle.secondary
-        )
-        self.start_button = discord.ui.Button(
-            label="시작", emoji="▶️", style=discord.ButtonStyle.primary
-        )
-        self.cancel_button = discord.ui.Button(
-            label="취소", emoji="🛑", style=discord.ButtonStyle.danger
-        )
-        self.join_button.callback = self._join
-        self.leave_button.callback = self._leave
-        self.start_button.callback = self._start
-        self.cancel_button.callback = self._cancel
-        for button in (
-            self.join_button,
-            self.leave_button,
-            self.start_button,
-            self.cancel_button,
-        ):
-            self.add_item(button)
-
-    def _active(self) -> bool:
-        t = self.tournament
-        return not t.cancelled and not t.started and tournaments.get(t.channel.id) is t
-
-    async def _refresh(self) -> None:
-        t = self.tournament
-        if t.message is not None:
-            try:
-                await t.message.edit(embed=_tournament_embed(t), view=self)
-            except discord.HTTPException:
-                pass
-
-    async def _join(self, interaction: discord.Interaction) -> None:
-        t = self.tournament
-        if not self._active():
-            await interaction.response.send_message(
-                "이미 시작했거나 끝난 토너먼트입니다.", ephemeral=True
-            )
-            return
-        if interaction.user.bot:
-            await interaction.response.send_message("봇은 참가할 수 없습니다.", ephemeral=True)
-            return
-        if any(player.id == interaction.user.id for player in t.players):
-            await interaction.response.send_message("이미 참가했습니다.", ephemeral=True)
-            return
-        if len(t.players) >= MAX_TOURNAMENT_PLAYERS:
-            await interaction.response.send_message(
-                f"참가 인원이 가득 찼습니다. (최대 {MAX_TOURNAMENT_PLAYERS}명)", ephemeral=True
-            )
-            return
-        t.players.append(interaction.user)
-        await interaction.response.send_message("🙋 참가했습니다!", ephemeral=True)
-        await self._refresh()
-
-    async def _leave(self, interaction: discord.Interaction) -> None:
-        t = self.tournament
-        if not self._active():
-            await interaction.response.send_message(
-                "이미 시작했거나 끝난 토너먼트입니다.", ephemeral=True
-            )
-            return
-        if not any(player.id == interaction.user.id for player in t.players):
-            await interaction.response.send_message("참가하지 않았습니다.", ephemeral=True)
-            return
-        t.players = [player for player in t.players if player.id != interaction.user.id]
-        await interaction.response.send_message("🚪 나갔습니다.", ephemeral=True)
-        await self._refresh()
-
-    async def _start(self, interaction: discord.Interaction) -> None:
-        t = self.tournament
-        if not self._active():
-            await interaction.response.send_message(
-                "이미 시작했거나 끝난 토너먼트입니다.", ephemeral=True
-            )
-            return
-        if interaction.user.id != t.host.id:
-            await interaction.response.send_message(
-                "주최자만 토너먼트를 시작할 수 있습니다.", ephemeral=True
-            )
-            return
-        if len(t.players) < 2:
-            await interaction.response.send_message(
-                "참가자가 2명 이상이어야 시작할 수 있습니다.", ephemeral=True
-            )
-            return
-        t.started = True
-        for button in (
-            self.join_button,
-            self.leave_button,
-            self.start_button,
-            self.cancel_button,
-        ):
-            button.disabled = True
-        await interaction.response.edit_message(embed=_tournament_started_embed(t), view=self)
-        asyncio.create_task(_run_tournament(t))
-
-    async def _cancel(self, interaction: discord.Interaction) -> None:
-        t = self.tournament
-        if interaction.user.id != t.host.id:
-            await interaction.response.send_message(
-                "주최자만 토너먼트를 취소할 수 있습니다.", ephemeral=True
-            )
-            return
-        if t.cancelled:
-            await interaction.response.send_message("이미 취소한 토너먼트입니다.", ephemeral=True)
-            return
-        was_started = t.started
-        _cancel_tournament(t)
-        try:
-            await interaction.response.edit_message(embed=_tournament_cancelled_embed(), view=None)
-        except discord.HTTPException:
-            pass
-        if was_started:
-            try:
-                await t.channel.send("🛑 토너먼트가 취소되었습니다.")
-            except discord.HTTPException:
-                pass
-
-
-async def _run_tournament(t: Tournament) -> None:
-    """싱글 토너먼트 대진표를 만들고 경기를 차례로 진행한다."""
-    try:
-        players: list[Player] = list(t.players)
-        while len(players) > 1 and not t.cancelled:
-            pairs = _t_pair(players)
-            pairs_count = len(pairs)
-            if pairs_count == 1:
-                round_title = "결승"
-            elif pairs_count == 2:
-                round_title = "준결승"
-            else:
-                round_title = f"{pairs_count * 2}강"
-            lines: list[str] = []
-            for p, q in pairs:
-                if p is None and q is None:
-                    continue
-                if q is None:
-                    lines.append(f"{_shorten(p.display_name, 20)} — 부전승")  # type: ignore[union-attr]
-                elif p is None:
-                    lines.append(f"{_shorten(q.display_name, 20)} — 부전승")
-                else:
-                    lines.append(f"{_shorten(p.display_name, 20)} **vs** {_shorten(q.display_name, 20)}")
-            try:
-                await t.channel.send(
-                    embed=discord.Embed(
-                        title=f"🏟️ 토너먼트 · {round_title}",
-                        description="\n".join(lines) or "경기 없음",
-                        color=discord.Color.blurple(),
-                    )
-                )
-            except discord.HTTPException:
-                pass
-            winners: list[Player] = []
-            for index, (p, q) in enumerate(pairs, 1):
-                if t.cancelled:
-                    return
-                if p is None and q is None:
-                    continue
-                if q is None:
-                    winners.append(p)  # type: ignore[arg-type]
-                    continue
-                if p is None:
-                    winners.append(q)
-                    continue
-                label = (
-                    f"토너먼트 {round_title}"
-                    if pairs_count == 1
-                    else f"토너먼트 {round_title} {index}경기"
-                )
-                winner = await _play_tournament_match(t, p, q, label)
-                if t.cancelled:
-                    return
-                if winner is not None:
-                    winners.append(winner)
-            players = winners
-        if t.cancelled or not players:
-            return
-        t.champion = players[0]
-        try:
-            await t.channel.send(
-                embed=discord.Embed(
-                    title="🏆 토너먼트 우승!",
-                    description=f"**{t.champion.mention}**님이 토너먼트에서 우승했습니다!",
-                    color=discord.Color.gold(),
-                )
-            )
-        except discord.HTTPException:
-            pass
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        traceback.print_exc()
-    finally:
-        if tournaments.get(t.channel.id) is t:
-            tournaments.pop(t.channel.id, None)
-
-
-async def _play_tournament_match(
-    t: Tournament, p: Player, q: Player, label: str
-) -> Player | None:
-    """토너먼트 한 경기를 칸타로 진행하고 이긴 사람을 돌려준다."""
-    while not t.cancelled:
-        start_at = time.time() + COUNTDOWN_SECONDS
-        match = Match(
-            channel=t.channel,
-            teams=((p,), (q,)),
-            topic=label,
-            started_at=start_at,
-            ends_at=start_at + t.minutes * 60,
-            kind="kanta",
-            record_from=start_at,
-            duration_minutes=t.minutes,
-            round_label=label,
-            tournament=t,
-        )
-        match.result_future = asyncio.get_running_loop().create_future()
-        matches[t.channel.id] = match
-        panel = await _send_message(match, embed=_countdown_embed(match, COUNTDOWN_SECONDS))
-        match.panel = panel  # type: ignore[assignment]
-        match.timer = asyncio.create_task(_run_kanta(match, panel, t.minutes, None))  # type: ignore[arg-type]
-        winner = await match.result_future
-        if t.cancelled or winner is None:
-            continue
-        if winner == "a":
-            return p
-        if winner == "b":
-            return q
-        try:
-            await t.channel.send(
-                f"🤝 {_shorten(p.display_name, 20)} vs {_shorten(q.display_name, 20)} 무승부! 다시 겨룹니다."
-            )
-        except discord.HTTPException:
-            pass
-    return None
-
-
-# ---------------------------------------------------------------------------
-# 예약 도전장
-# ---------------------------------------------------------------------------
-
-def _parse_reserved_time(text: str) -> float | None:
-    """'HH:MM' (KST 24시간)을 다음에 오는 시각(unix time)으로 바꾼다. 형식이 틀리면 None."""
-    found = re.fullmatch(r"\s*(\d{1,2})\s*[:시]\s*(\d{1,2})\s*분?\s*", text)
-    if found is None:
-        return None
-    hour, minute = int(found.group(1)), int(found.group(2))
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        return None
-    now = datetime.now(KST)
-    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if target <= now:
-        target += timedelta(days=1)
-    return target.timestamp()
-
-
-async def _post_challenge(
-    channel: discord.TextChannel | discord.Thread,
-    *,
-    challenger: Player,
-    opponent: Player,
-    kind: str,
-    topic: str | None,
-    minutes: int = 0,
-) -> Challenge | None:
-    """상호작용 없이 채널에 도전장을 보낸다. (예약 도전장)"""
-    challenge = Challenge(
-        channel=channel,
-        challenger=challenger,
-        opponent=opponent,
-        kind=kind,
-        topic=topic,
-        minutes=minutes,
-        created_at=time.time(),
-    )
-    view = ChallengeView(challenge)
-    challenges[channel.id] = challenge
-    try:
-        message = await channel.send(embed=_challenge_embed(challenge), view=view)
-    except Exception:
-        if challenges.get(channel.id) is challenge:
-            challenges.pop(channel.id, None)
-        raise
-    challenge.message = message
-    return challenge
-
-
-async def _fire_reservation(reservation_id: int) -> None:
-    reservation = storage().get_reservation(reservation_id)
-    if reservation is None:
-        return
-    try:
-        channel = bot.get_channel(reservation.channel_id)
-        if channel is None:
-            try:
-                channel = await bot.fetch_channel(reservation.channel_id)
-            except (discord.HTTPException, ValueError):
-                channel = None
-        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
-            return
-        if channel.id in matches or channel.id in challenges or channel.id in tournaments:
-            await channel.send(
-                "⏰ 예약 도전장을 보내려 했지만 이 채널에 이미 진행 중인 경기나 도전장이 있어 보내지 못했습니다."
-            )
-            return
-        guild = getattr(channel, "guild", None)
-        challenger = _restore_player(
-            guild, {"id": reservation.challenger_id, "name": reservation.challenger_name}
-        )
-        opponent = _restore_player(
-            guild, {"id": reservation.opponent_id, "name": reservation.opponent_name}
-        )
-        if getattr(opponent, "bot", False):
-            return
-        await _post_challenge(
-            channel,
-            challenger=challenger,
-            opponent=opponent,
-            kind="keybae",
-            topic=reservation.topic or None,
-        )
-    except Exception:
-        traceback.print_exc()
-    finally:
-        storage().delete_reservation(reservation_id)
-
-
-async def _await_reservation(reservation_id: int) -> None:
-    """예약 시각이 되면 도전장을 보낸다."""
-    try:
-        while True:
-            reservation = storage().get_reservation(reservation_id)
-            if reservation is None:
-                return
-            delay = reservation.at - time.time()
-            if delay <= 0:
-                break
-            await asyncio.sleep(delay)
-        await _fire_reservation(reservation_id)
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        traceback.print_exc()
-    finally:
-        _reservation_tasks.pop(reservation_id, None)
-
-
-def _schedule_reservation(reservation_id: int) -> None:
-    task = _reservation_tasks.get(reservation_id)
-    if task is not None and not task.done():
-        return
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    _reservation_tasks[reservation_id] = loop.create_task(_await_reservation(reservation_id))
-
-
-def _restore_reservations() -> None:
-    """예약 도전장 타이머를 다시 건다. 너무 오래 지난 예약은 지운다."""
-    now = time.time()
-    for reservation in storage().list_reservations():
-        if reservation.at < now - 600:
-            storage().delete_reservation(reservation.id)
-            continue
-        _schedule_reservation(reservation.id)
-
-
 async def _restore_state() -> None:
-    """봇이 켜지면 DB에 남은 진행 중인 경기·판정 버튼·예약을 되살린다."""
+    """봇이 켜지면 DB에 남은 진행 중인 경기·판정 버튼을 되살리고 오래된 상태를 정리한다."""
     global _state_restored
     if _state_restored:
         return
     _state_restored = True
+    now = time.time()
     for channel_id, raw in storage().all_active_matches():
         try:
             data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("active match snapshot is not an object")
+            if float(data.get("ends_at", 0.0)) < now - STALE_MATCH_GRACE:
+                storage().delete_active_match(channel_id)
+                continue
             channel = bot.get_channel(channel_id)
             if channel is None:
                 try:
@@ -2351,7 +1809,9 @@ async def _restore_state() -> None:
             print(f"[복구] 진행 중이던 경기를 되살렸습니다: 채널 {channel_id} ({match.kind})")
         except Exception:
             traceback.print_exc()
+            storage().delete_active_match(channel_id)
 
+    storage().prune_verdicts(now - VERDICT_TTL)
     for message_id, channel_id, raw in storage().all_verdicts():
         try:
             data = json.loads(raw)
@@ -2386,7 +1846,7 @@ async def _restore_state() -> None:
             bot.add_view(VerdictView(poll, fake_match), message_id=message_id)
         except Exception:
             traceback.print_exc()
-    _restore_reservations()
+            storage().delete_verdict(message_id)
 
 
 async def _disqualify_match(match: Match, culprit: Player) -> None:
@@ -2562,8 +2022,6 @@ def _match_channel(
         return None, "텍스트 채널이나 스레드에서만 키배를 열 수 있습니다."
     if channel.id in matches or channel.id in challenges:
         return None, "이 채널에는 이미 진행 중인 키배가 있거나 대기 중인 도전장이 있습니다. `/현황`으로 확인해 주세요."
-    if channel.id in tournaments:
-        return None, "이 채널에는 진행 중인 토너먼트가 있습니다. 끝나거나 취소된 뒤에 열어 주세요."
     return channel, ""
 
 
@@ -2834,33 +2292,21 @@ async def kb_judge(interaction: discord.Interaction) -> None:
 
 @bot.tree.command(
     name="키배취소",
-    description="진행 중인 키배·칸타·장애타·근성타·속도전·도전장·토너먼트를 취소합니다.",
+    description="진행 중인 키배·칸타·장애타·근성타·속도전·도전장을 취소합니다.",
 )
 @app_commands.guild_only()
 async def kb_cancel(interaction: discord.Interaction) -> None:
     cid = interaction.channel_id or 0
     match = matches.get(cid)
     if match is not None:
-        if match.tournament is not None:
-            if interaction.user.id != match.tournament.host.id:
-                await interaction.response.send_message(
-                    "토너먼트 경기는 주최자만 취소할 수 있습니다.", ephemeral=True
-                )
-                return
-            _cancel_tournament(match.tournament)
-            await interaction.response.send_message("🛑 토너먼트를 취소했습니다.")
-            return
         if interaction.user.id not in match.participant_ids:
             await interaction.response.send_message("키배 참가자만 취소할 수 있습니다.", ephemeral=True)
             return
         _finish(match)
-        refund = _refund_bets(match)
         if match.kind in TIMED_KINDS:
             text = f"🛑 {_KIND_LABELS[match.kind]}가 취소되었습니다."
         else:
             text = "🛑 키배가 취소되었습니다."
-        if refund:
-            text += f"\n{refund}"
         await interaction.response.send_message(text)
         if match.kind in TIMED_KINDS and match.panel is not None:
             try:
@@ -2884,22 +2330,6 @@ async def kb_cancel(interaction: discord.Interaction) -> None:
                 pass
         return
 
-    tournament = tournaments.get(cid)
-    if tournament is not None:
-        if interaction.user.id != tournament.host.id:
-            await interaction.response.send_message(
-                "토너먼트 주최자만 취소할 수 있습니다.", ephemeral=True
-            )
-            return
-        _cancel_tournament(tournament)
-        await interaction.response.send_message("🛑 토너먼트를 취소했습니다.")
-        try:
-            if tournament.message is not None:
-                await tournament.message.edit(embed=_tournament_cancelled_embed(), view=None)
-        except discord.HTTPException:
-            pass
-        return
-
     await interaction.response.send_message("이 채널에는 진행 중인 키배가 없습니다.", ephemeral=True)
 
 
@@ -2916,8 +2346,12 @@ async def kb_forfeit(interaction: discord.Interaction) -> None:
     if match.finished:
         await interaction.response.send_message("이미 끝난 경기입니다.", ephemeral=True)
         return
-    await interaction.response.defer()
+    await interaction.response.defer(ephemeral=True)
+    if match.finished or matches.get(interaction.channel_id or 0) is not match:
+        await interaction.followup.send("이미 끝난 경기입니다.", ephemeral=True)
+        return
     await _forfeit_match(match, interaction.user)
+    await interaction.followup.send("🏳️ 기권 처리했습니다.", ephemeral=True)
 
 
 @bot.tree.command(name="현황", description="이 채널의 진행 중인 키배·도전장 상태를 보여 줍니다.")
@@ -3191,207 +2625,15 @@ async def kb_history(interaction: discord.Interaction, 번호: int | None = None
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(name="포인트", description="가상 포인트 잔액을 보여 줍니다.")
-@app_commands.describe(유저="잔액을 볼 유저 (선택, 기본은 나)")
-@app_commands.guild_only()
-async def kb_points(interaction: discord.Interaction, 유저: discord.Member | None = None) -> None:
-    target = 유저 or interaction.user
-    guild_id = interaction.guild_id or 0
-    balance = storage().get_points(guild_id, target.id)
-    name = discord.utils.escape_markdown(target.display_name)
-    embed = discord.Embed(
-        title=f"🎯 {name}의 포인트",
-        description=(
-            f"잔액: **{balance}P**\n\n"
-            "경기가 진행 중일 때 `/베팅 선택:A 금액:100`처럼 승자에게 걸 수 있습니다.\n"
-            "맞히면 건 만큼 두 배로 돌려받고, 틀리면 잃습니다. 무승부·취소는 환불됩니다.\n"
-            f"처음 시작 잔액은 {DEFAULT_POINTS}P입니다."
-        ),
-        color=discord.Color.gold(),
-    )
-    await interaction.response.send_message(embed=embed, ephemeral=유저 is None)
-
-
-@bot.tree.command(name="베팅", description="진행 중인 경기의 승자에게 가상 포인트를 겁니다.")
-@app_commands.describe(선택="이길 것 같은 쪽 (A 또는 B)", 금액="거는 포인트 (1 이상, 잔액 이하)")
-@app_commands.guild_only()
-async def kb_bet(interaction: discord.Interaction, 선택: str, 금액: int) -> None:
-    guild_id = interaction.guild_id or 0
-    match = matches.get(interaction.channel_id or 0)
-    if match is None or match.finished:
-        await interaction.response.send_message("이 채널에는 진행 중인 경기가 없습니다.", ephemeral=True)
-        return
-    if not guild_id:
-        await interaction.response.send_message("서버에서만 베팅할 수 있습니다.", ephemeral=True)
-        return
-    if interaction.user.id in match.participant_ids:
-        await interaction.response.send_message("참가자는 베팅할 수 없습니다.", ephemeral=True)
-        return
-    if interaction.user.id in match.bets:
-        await interaction.response.send_message(
-            "이미 이 경기에 베팅했습니다. 한 경기에 한 번만 걸 수 있습니다.", ephemeral=True
-        )
-        return
-    choice = 선택.strip().upper().replace("팀", "").strip()
-    if choice not in ("A", "B"):
-        await interaction.response.send_message("선택은 `A` 또는 `B`로 적어 주세요.", ephemeral=True)
-        return
-    if 금액 < 1:
-        await interaction.response.send_message("금액은 1P 이상이어야 합니다.", ephemeral=True)
-        return
-    balance = storage().get_points(guild_id, interaction.user.id)
-    if 금액 > balance:
-        await interaction.response.send_message(f"잔액이 부족합니다. (현재 {balance}P)", ephemeral=True)
-        return
-    side = 0 if choice == "A" else 1
-    storage().add_points(guild_id, interaction.user.id, -금액)
-    match.bets[interaction.user.id] = (side, 금액)
-    match.bet_names[interaction.user.id] = interaction.user.display_name
-    _save_match_state(match)
-    await interaction.response.send_message(
-        f"🎲 **{_poll_label(match, side)}**에 **{금액}P**를 걸었습니다. (남은 포인트 {balance - 금액}P)",
-        ephemeral=True,
-    )
-
-
-@bot.tree.command(name="토너먼트", description="참가 신청을 받아 싱글 토너먼트를 엽니다. (2~8명)")
-@app_commands.describe(시간="경기 시간(분), 1~10. 비우면 칸타 기본 시간")
-@app_commands.guild_only()
-async def kb_tournament(interaction: discord.Interaction, 시간: int | None = None) -> None:
-    channel, error = _match_channel(interaction)
-    if error:
-        await interaction.response.send_message(error, ephemeral=True)
-        return
-    if 시간 is not None and not 1 <= 시간 <= KANTA_MAX_MINUTES:
-        await interaction.response.send_message(
-            f"시간은 1분에서 {KANTA_MAX_MINUTES}분 사이로 정해 주세요.", ephemeral=True
-        )
-        return
-    minutes = 시간 if 시간 is not None else storage().get_settings(interaction.guild_id or 0).kanta_minutes
-    t = Tournament(channel=channel, host=interaction.user, minutes=minutes)
-    view = TournamentView(t)
-    tournaments[channel.id] = t
-    await interaction.response.send_message(embed=_tournament_embed(t), view=view)
-    message = await interaction.original_response()
-    t.message = message  # type: ignore[assignment]
-
-
-@bot.tree.command(name="예약", description="정해진 시각(KST)에 키배 도전장을 보내도록 예약합니다.")
-@app_commands.describe(
-    상대="맞붙을 상대",
-    시간="도전장을 보낼 시각 (KST, HH:MM. 이미 지났으면 내일)",
-    주제="키배 주제 (선택, '랜덤'이면 무작위)",
-)
-@app_commands.guild_only()
-async def kb_reserve(
-    interaction: discord.Interaction,
-    상대: discord.Member,
-    시간: str,
-    주제: str | None = None,
-) -> None:
-    if 상대.bot:
-        await interaction.response.send_message("봇과는 키배할 수 없습니다.", ephemeral=True)
-        return
-    if 상대.id == interaction.user.id:
-        await interaction.response.send_message("자기 자신과는 키배할 수 없습니다.", ephemeral=True)
-        return
-    channel = interaction.channel
-    if not isinstance(channel, (discord.TextChannel, discord.Thread)):
-        await interaction.response.send_message(
-            "텍스트 채널이나 스레드에서만 예약할 수 있습니다.", ephemeral=True
-        )
-        return
-    at = _parse_reserved_time(시간)
-    if at is None:
-        await interaction.response.send_message(
-            "시간은 `21:30`처럼 시각:분(HH:MM, 24시간, KST)으로 적어 주세요.", ephemeral=True
-        )
-        return
-    guild_id = interaction.guild_id or 0
-    existing = storage().list_reservations(guild_id=guild_id, channel_id=channel.id)
-    if len(existing) >= 20:
-        await interaction.response.send_message(
-            "이 채널의 예약은 20개까지 둘 수 있습니다.", ephemeral=True
-        )
-        return
-    topic = _resolve_topic(주제) or ""
-    reservation_id = storage().add_reservation(
-        guild_id,
-        channel.id,
-        interaction.user.id,
-        interaction.user.display_name,
-        상대.id,
-        상대.display_name,
-        topic,
-        at,
-    )
-    _schedule_reservation(reservation_id)
-    when = datetime.fromtimestamp(at, KST).strftime("%m월 %d일 %H:%M")
-    await interaction.response.send_message(
-        f"⏰ 예약 #{reservation_id}을 잡았습니다. {when} (KST)에 {상대.mention}에게 도전장을 보냅니다.",
-        ephemeral=True,
-    )
-
-
-@bot.tree.command(name="예약목록", description="이 채널의 예약 도전장을 보여 줍니다.")
-@app_commands.guild_only()
-async def kb_reserve_list(interaction: discord.Interaction) -> None:
-    guild_id = interaction.guild_id or 0
-    rows = storage().list_reservations(guild_id=guild_id, channel_id=interaction.channel_id or 0)
-    if not rows:
-        await interaction.response.send_message("이 채널에는 예약 도전장이 없습니다.", ephemeral=True)
-        return
-    lines: list[str] = []
-    for reservation in rows:
-        topic = _shorten(reservation.topic, 40) if reservation.topic else "자유 주제"
-        lines.append(
-            f"`#{reservation.id}` <t:{int(reservation.at)}:f> — "
-            f"{_shorten(reservation.challenger_name, 20)} → {_shorten(reservation.opponent_name, 20)} · 주제: {topic}"
-        )
-    embed = discord.Embed(
-        title="⏰ 예약 도전장 목록",
-        description="\n".join(lines[:20]),
-        color=discord.Color.blurple(),
-    )
-    embed.set_footer(text="취소하려면 /예약취소 번호:<번호>")
-    await interaction.response.send_message(embed=embed, ephemeral=True)
-
-
-@bot.tree.command(name="예약취소", description="예약 도전장을 취소합니다.")
-@app_commands.describe(번호="취소할 예약 번호 (/예약목록에서 확인)")
-@app_commands.guild_only()
-async def kb_reserve_cancel(interaction: discord.Interaction, 번호: int) -> None:
-    reservation = storage().get_reservation(번호)
-    guild_id = interaction.guild_id or 0
-    if reservation is None or reservation.guild_id != guild_id:
-        await interaction.response.send_message("해당 번호의 예약이 없습니다.", ephemeral=True)
-        return
-    permissions = getattr(interaction.user, "guild_permissions", None)
-    is_admin = bool(permissions and permissions.manage_guild)
-    if interaction.user.id != reservation.challenger_id and not is_admin:
-        await interaction.response.send_message(
-            "예약한 사람이나 관리자만 취소할 수 있습니다.", ephemeral=True
-        )
-        return
-    storage().delete_reservation(번호)
-    task = _reservation_tasks.get(번호)
-    if task is not None and not task.done():
-        task.cancel()
-    await interaction.response.send_message(f"🛑 예약 #{번호}을 취소했습니다.")
-
-
 async def _force_end_match(match: Match, reason: str | None = None) -> None:
     """관리자가 진행 중인 경기를 판정 없이 강제로 끝낸다."""
     if match.finished:
         return
     _finish(match)
-    refund = _refund_bets(match)
     label = _KIND_LABELS.get(match.kind, "키배")
     text = f"🛑 관리자가 {label}를 강제 종료했습니다."
     if reason:
         text += f" (사유: {_shorten(reason, 100)})"
-    if refund:
-        text += f"\n{refund}"
     try:
         await _send_message(match, text, fallback=match.fallback)
         if match.kind in TIMED_KINDS and match.panel is not None:
@@ -3400,7 +2642,7 @@ async def _force_end_match(match: Match, reason: str | None = None) -> None:
         traceback.print_exc()
 
 
-@bot.tree.command(name="키배강제종료", description="진행 중인 경기·도전장·토너먼트를 강제로 끝냅니다. (관리자 전용)")
+@bot.tree.command(name="키배강제종료", description="진행 중인 경기·도전장을 강제로 끝냅니다. (관리자 전용)")
 @app_commands.describe(사유="종료 사유 (선택)", 유저="이 유저를 경기에서 뺄 때만 지정 (선택)")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
@@ -3453,16 +2695,6 @@ async def kb_force_end(
                 pass
         await interaction.response.send_message("🛑 도전장을 강제로 취소했습니다.")
         return
-    tournament = tournaments.get(cid)
-    if tournament is not None:
-        _cancel_tournament(tournament)
-        try:
-            if tournament.message is not None:
-                await tournament.message.edit(embed=_tournament_cancelled_embed(), view=None)
-        except discord.HTTPException:
-            pass
-        await interaction.response.send_message("🛑 토너먼트를 강제로 취소했습니다.")
-        return
     await interaction.response.send_message("이 채널에는 진행 중인 경기나 도전장이 없습니다.", ephemeral=True)
 
 
@@ -3498,17 +2730,12 @@ HELP_SECTIONS: tuple[tuple[str, str], ...] = (
         "🏳️ 판결 · 기권 · 취소 · 현황",
         "`/판결` — 키배를 끝내고 판정합니다.\n"
         "`/기권` — 참가자가 기권하면 상대 승리로 바로 판정합니다.\n"
-        "`/키배취소` — 참가자가 진행 중인 경기·도전장·토너먼트를 취소합니다.\n"
+        "`/키배취소` — 참가자가 진행 중인 경기나 대기 중인 도전장을 취소합니다.\n"
         "`/현황` — 남은 시간, 발언 수, 현재 점수를 보여 줍니다.",
     ),
     (
-        "🎮 놀이",
-        "`/주제` — 랜덤 주제 하나 (도전장 주제에 `랜덤`을 넣어도 무작위 주제)\n"
-        "`/포인트 [유저]` — 가상 포인트 잔액\n"
-        "`/베팅 선택:A 금액:100` — 진행 중인 경기 승자에 베팅 (맞히면 2배, 무승부·취소는 환불)\n"
-        "`/토너먼트 [시간]` — 참가 신청을 받아 2~8명 싱글 토너먼트 개최\n"
-        "`/예약 상대 시간 [주제]` — KST HH:MM에 도전장을 보내도록 예약 (시간: `21:30`)\n"
-        "`/예약목록`, `/예약취소 번호` — 예약 확인·취소",
+        "🎲 주제",
+        "`/주제` — 랜덤 주제 하나 (도전장 주제에 `랜덤`을 넣어도 무작위 주제)",
     ),
     (
         "📊 기록",
@@ -3521,7 +2748,7 @@ HELP_SECTIONS: tuple[tuple[str, str], ...] = (
         "⚙️ 설정 (관리자)",
         "`/설정` — 기록 채널, 칸타·장애타·근성타 시간, 키배 제한 시간, 금지어, 욕설 감점, 관전자 예측 점수, 알림 역할, "
         "AI 키·모델·말투를 바꿉니다.\n"
-        "`/키배강제종료 [사유] [유저]` — 경기·도전장·토너먼트를 강제로 끝내거나 참가자를 뺍니다.\n"
+        "`/키배강제종료 [사유] [유저]` — 경기·도전장을 강제로 끝내거나 참가자를 뺍니다.\n"
         "`/시즌초기화` — 이번 달 시즌 랭킹 기록을 지웁니다.\n"
         "AI 키는 Gemini(`AIza...`), OpenRouter(`sk-or-...`), NVIDIA(`nvapi-...`)를 지원합니다.",
     ),
@@ -3799,6 +3026,10 @@ async def on_message(message: discord.Message) -> None:
         return
     now = time.time()
     _channel_message_at[message.channel.id] = now
+    if len(_channel_message_at) > 2000:
+        cutoff = now - 86400
+        for channel_id in [cid for cid, at in _channel_message_at.items() if at < cutoff]:
+            _channel_message_at.pop(channel_id, None)
     match = matches.get(message.channel.id)
     if match is None or match.finished or now < match.record_from or now > match.ends_at:
         return
