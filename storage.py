@@ -13,6 +13,7 @@ DEFAULT_DB_PATH = "keybae.db"
 class GuildSettings:
     record_channel_id: int | None = None
     kanta_minutes: int = 3
+    jangae_minutes: int = 3
     profanity_penalty: float = 3.0
     banned_words: tuple[str, ...] = ()
     ai_api_key: str = ""  # /설정에서 넣은 서버 전용 AI 키 (없으면 환경 변수 설정 사용)
@@ -26,7 +27,7 @@ class MatchRecord:
     """판결 기록 한 줄 (/기보에 보여 준다)."""
 
     recorded_at: float
-    kind: str  # "keybae" | "kanta" | "team"
+    kind: str  # "keybae" | "kanta" | "jangae" | "team"
     mode: str  # "rules" | "ai"
     topic: str
     team_a: str
@@ -85,6 +86,7 @@ class Storage:
                 guild_id INTEGER PRIMARY KEY,
                 record_channel_id INTEGER,
                 kanta_minutes INTEGER NOT NULL DEFAULT 3,
+                jangae_minutes INTEGER NOT NULL DEFAULT 3,
                 profanity_penalty REAL NOT NULL DEFAULT 3.0,
                 banned_words TEXT NOT NULL DEFAULT '',
                 ai_api_key TEXT NOT NULL DEFAULT '',
@@ -132,6 +134,10 @@ class Storage:
             self.conn.execute(
                 "ALTER TABLE settings ADD COLUMN match_minutes INTEGER NOT NULL DEFAULT 0"
             )
+        if "jangae_minutes" not in columns:
+            self.conn.execute(
+                "ALTER TABLE settings ADD COLUMN jangae_minutes INTEGER NOT NULL DEFAULT 3"
+            )
         self.conn.commit()
 
     def close(self) -> None:
@@ -148,6 +154,7 @@ class Storage:
         return GuildSettings(
             record_channel_id=row["record_channel_id"],
             kanta_minutes=int(row["kanta_minutes"]),
+            jangae_minutes=int(row["jangae_minutes"]),
             profanity_penalty=float(row["profanity_penalty"]),
             banned_words=banned,
             ai_api_key=str(row["ai_api_key"]),
@@ -160,12 +167,13 @@ class Storage:
         self.conn.execute(
             """
                             INSERT INTO settings
-                (guild_id, record_channel_id, kanta_minutes, profanity_penalty, banned_words,
+                (guild_id, record_channel_id, kanta_minutes, jangae_minutes, profanity_penalty, banned_words,
                  ai_api_key, ai_provider, ai_model, match_minutes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET
                 record_channel_id = excluded.record_channel_id,
                 kanta_minutes = excluded.kanta_minutes,
+                jangae_minutes = excluded.jangae_minutes,
                 profanity_penalty = excluded.profanity_penalty,
                 banned_words = excluded.banned_words,
                 ai_api_key = excluded.ai_api_key,
@@ -177,6 +185,7 @@ class Storage:
                 guild_id,
                 settings.record_channel_id,
                 settings.kanta_minutes,
+                settings.jangae_minutes,
                 settings.profanity_penalty,
                 ",".join(settings.banned_words),
                 settings.ai_api_key,

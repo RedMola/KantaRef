@@ -17,6 +17,14 @@ CATEGORY_MAX: dict[str, int] = {
     "성실도": 10,
 }
 
+# 장애타 전용 채점 항목: 욕설을 얼마나 잘하는지를 본다.
+JANGAE_CATEGORY_MAX: dict[str, int] = {
+    "욕설력": 40,
+    "화력": 30,
+    "독창성": 20,
+    "성실도": 10,
+}
+
 # 논리 전개를 보여 주는 연결어와 구조 표시
 LOGIC_WORDS = (
     "그래서", "따라서", "그러므로", "그러니", "왜냐하면", "때문", "이유는", "근거는",
@@ -81,8 +89,9 @@ class JudgeRules:
 
     banned_words: tuple[str, ...] = ()
     profanity_penalty: float = 3.0  # 욕설·금지어 1회당 태도 감점
-    allow_profanity: bool = False  # 칸타: 욕설은 허용이라 감점하지 않는다
+    allow_profanity: bool = False  # 칸타·장애타: 욕설은 허용이라 감점하지 않는다
     forbid_past: bool = False  # 칸타: 과거 언급 금지 (과거배제). 어기면 실격
+    jangae: bool = False  # 장애타: 욕설 실력(욕설력·화력·독창성·성실도)으로 채점
 
 
 DEFAULT_RULES = JudgeRules()
@@ -165,6 +174,15 @@ def _attack_word_hits(text: str, rules: JudgeRules) -> int:
 def past_hits(text: str) -> int:
     """과거 언급 표현 횟수. (칸타 과거배제)"""
     return sum(text.count(word) for word in PAST_WORDS)
+
+
+def _jangae_terms(rules: JudgeRules) -> tuple[str, ...]:
+    """장애타 채점에 쓰는 욕설·비하 표현 목록 (중복 제거)."""
+    terms: list[str] = []
+    for word in (*PROFANITY, *rules.banned_words, *MOCKING):
+        if word and word not in terms:
+            terms.append(word)
+    return tuple(terms)
 
 
 def _best_line(entries: list[Entry], rules: JudgeRules) -> str | None:
@@ -259,8 +277,63 @@ def style_report(entries: list[Entry], rules: JudgeRules = DEFAULT_RULES) -> Sty
     return report
 
 
+def _score_jangae(entries: list[Entry], rules: JudgeRules) -> SideScore:
+    """장애타 채점: 욕설을 얼마나 많이, 세게, 다양하게, 성실하게 썼는지 본다."""
+    if not entries:
+        score = _empty_score()
+        score.categories = {name: 0.0 for name in JANGAE_CATEGORY_MAX}
+        return score
+
+    text = "\n".join(entry.content for entry in entries if entry.content)
+    char_count = len(re.sub(r"\s", "", text))
+    message_count = len(entries)
+    terms = _jangae_terms(rules)
+    hits = sum(text.count(word) for word in terms)
+    distinct = sum(1 for word in terms if word in text)
+
+    profanity = min(JANGAE_CATEGORY_MAX["욕설력"], hits * 2.5)
+    power = min(JANGAE_CATEGORY_MAX["화력"], hits / message_count * 10)
+    creativity = min(JANGAE_CATEGORY_MAX["독창성"], distinct * 4)
+
+    normalized = [re.sub(r"\s+", "", entry.content) for entry in entries if entry.content.strip()]
+    duplicate_count = len(normalized) - len(set(normalized))
+    sincerity = max(
+        0.0,
+        min(JANGAE_CATEGORY_MAX["성실도"], message_count * 1.2 + char_count / 120) - duplicate_count * 1.0,
+    )
+
+    categories = {
+        "욕설력": round(profanity, 1),
+        "화력": round(power, 1),
+        "독창성": round(creativity, 1),
+        "성실도": round(sincerity, 1),
+    }
+
+    best_line: str | None = None
+    best_rank = (-1, -1)
+    for entry in entries:
+        content = entry.content.strip()
+        if not content:
+            continue
+        rank = (sum(content.count(word) for word in terms), len(content))
+        if rank > best_rank:
+            best_rank = rank
+            best_line = content
+
+    return SideScore(
+        categories=categories,
+        total=round(sum(categories.values()), 1),
+        message_count=message_count,
+        char_count=char_count,
+        best_line=best_line,
+        style=style_report(entries, rules),
+    )
+
+
 def score_side(entries: list[Entry], rules: JudgeRules = DEFAULT_RULES) -> SideScore:
     """발언 목록 하나를 채점한다. (판정과 현황 표시에 함께 쓴다)"""
+    if rules.jangae:
+        return _score_jangae(entries, rules)
     if not entries:
         return _empty_score()
 

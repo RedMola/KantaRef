@@ -3,6 +3,7 @@
 슬래시 명령어:
     /키배 상대 [주제]          - 키배 도전장 (상대가 수락하면 시작)
     /칸타 상대 [주제] [시간]    - 칸타 도전장 (수락하면 카운트다운 뒤 시작, 끝나면 자동 판정)
+    /장애타 상대 [주제] [시간]  - 장애타 도전장 (욕설 실력으로 자동 판정)
     /팀전 상대1 [상대2] [상대3] [팀원1] [팀원2] [주제] - 팀전 키배 바로 시작 (최대 3:3)
     /판결                      - 키배를 끝내고 판정
     /키배취소                  - 키배·칸타·도전장 취소
@@ -38,7 +39,6 @@ from ai_judge import (
     resolve_config,
 )
 from judge import (
-    CATEGORY_MAX,
     Entry,
     JudgeRules,
     SideScore,
@@ -96,8 +96,20 @@ COUNTDOWN_SECONDS = 3
 KANTA_MAX_MINUTES = 10
 MATCH_MAX_MINUTES = 120
 HISTORY_LIMIT = 5
-_KIND_LABELS = {"keybae": "키배", "kanta": "칸타", "team": "팀전"}
-# 칸타 중 남은 시간 안내: (남은 초, 표시 문구)
+_KIND_LABELS = {"keybae": "키배", "kanta": "칸타", "jangae": "장애타", "team": "팀전"}
+# 판정 항목 표시: 이름 -> (이모지, 만점)
+_CATEGORY_DISPLAY: dict[str, tuple[str, int]] = {
+    "논리력": ("🧠", 25),
+    "근거력": ("📎", 25),
+    "반박력": ("🔁", 20),
+    "태도": ("🙇", 20),
+    "욕설력": ("🤬", 40),
+    "화력": ("🔥", 30),
+    "독창성": ("🎨", 20),
+    "성실도": ("✍️", 10),
+}
+TIMED_KINDS = ("kanta", "jangae")  # 카운트다운·제한 시간·자동 판정 모드
+# 칸타·장애타 중 남은 시간 안내: (남은 초, 표시 문구)
 KANTA_NOTICES: tuple[tuple[int, str], ...] = ((60, "1분"), (30, "30초"), (10, "10초"))
 CHALLENGE_TIMEOUT = 300  # 도전장 응답 대기 시간(초)
 POLL_FIELD_NAME = "🗳️ 관전자 투표"
@@ -130,10 +142,10 @@ class Match:
     topic: str | None
     started_at: float
     ends_at: float
-    kind: str = "keybae"  # "keybae" | "kanta"
+    kind: str = "keybae"  # "keybae" | "kanta" | "jangae"
     team_battle: bool = False
     record_from: float = 0.0  # 이 시각 이후 메시지만 기록한다 (0이면 started_at)
-    duration_minutes: int = 0  # 칸타 진행 시간 (리매치 때 다시 쓴다)
+    duration_minutes: int = 0  # 칸타·장애타 진행 시간 (리매치 때 다시 쓴다)
     entries: dict[int, list[Entry]] = field(default_factory=dict)
     finished: bool = False
     timer: asyncio.Task[None] | None = None
@@ -166,9 +178,9 @@ class Challenge:
     channel: discord.TextChannel | discord.Thread
     challenger: Player
     opponent: Player
-    kind: str  # "keybae" | "kanta"
+    kind: str  # "keybae" | "kanta" | "jangae"
     topic: str | None
-    minutes: int = 0  # 칸타만 사용
+    minutes: int = 0  # 칸타·장애타만 사용
     created_at: float = 0.0
     message: discord.Message | None = None
     resolved: bool = False
@@ -323,6 +335,15 @@ def _challenge_embed(challenge: Challenge) -> discord.Embed:
             "**칸타 규칙:** 욕설은 허용(감점 없음) · 과거 언급은 금지(어기면 즉시 실격)"
         )
         color = discord.Color.blurple()
+    elif challenge.kind == "jangae":
+        title = "💢 장애타 도전장!"
+        mode = f"장애타 · {challenge.minutes}분 욕설 실력 겨루기"
+        rule = (
+            f"{challenge.opponent.mention}이(가) **수락**을 누르면 3-2-1 카운트다운 뒤 시작합니다. "
+            "시간이 끝나면 자동으로 판정합니다.\n"
+            "**장애타 규칙:** 욕설 허용(감점 없음) · 욕설을 얼마나 잘하는지(욕설력·화력·독창성·성실도)로 판정"
+        )
+        color = discord.Color.dark_magenta()
     else:
         title = "⚔️ 키배 도전장!"
         mode = f"키배 · 최대 {_match_minutes_for(_guild_id_of(challenge.channel))}분"
@@ -354,11 +375,12 @@ def _challenge_embed(challenge: Challenge) -> discord.Embed:
 
 def _challenge_status_embed(challenge: Challenge) -> discord.Embed:
     topic = _shorten(challenge.topic, 200) if challenge.topic else "자유 주제"
-    mode = (
-        f"칸타 · {challenge.minutes}분"
-        if challenge.kind == "kanta"
-        else f"키배 · 최대 {_match_minutes_for(_guild_id_of(challenge.channel))}분"
-    )
+    if challenge.kind == "kanta":
+        mode = f"칸타 · {challenge.minutes}분"
+    elif challenge.kind == "jangae":
+        mode = f"장애타 · {challenge.minutes}분"
+    else:
+        mode = f"키배 · 최대 {_match_minutes_for(_guild_id_of(challenge.channel))}분"
     return discord.Embed(
         title="📋 도전장 대기 중",
         description=(
@@ -407,7 +429,7 @@ def _cancelled_challenge_embed() -> discord.Embed:
 def _countdown_embed(match: Match, number: int) -> discord.Embed:
     topic = _shorten(match.topic, 200) if match.topic else "자유 주제"
     return discord.Embed(
-        title="🔢 칸타 카운트다운",
+        title=f"{'💢 장애타' if match.kind == 'jangae' else '🔢 칸타'} 카운트다운",
         description=(
             f"# {number}\n"
             f"{_versus_text(match)}\n"
@@ -420,14 +442,28 @@ def _countdown_embed(match: Match, number: int) -> discord.Embed:
 
 def _kanta_start_embed(match: Match, minutes: int) -> discord.Embed:
     topic = _shorten(match.topic, 200) if match.topic else "자유 주제"
-    embed = discord.Embed(
-        title="🔔 칸타 시작!",
-        description=(
-            f"{_versus_text(match)}\n"
-            f"**주제:** {topic}\n\n"
+    if match.kind == "jangae":
+        title = "💢 장애타 시작!"
+        body = (
+            f"지금부터 **{minutes}분** 동안 욕설 실력을 겨룹니다. 시간이 끝나면 봇이 **컷!**을 외치고 바로 판정합니다.\n"
+            "끝나기 전에는 `/판결`로 판정할 수 없습니다.\n\n"
+            "**장애타 규칙:** 욕설은 허용(감점 없음) · 욕설을 얼마나 잘하는지(욕설력·화력·독창성·성실도)로 판정"
+        )
+        footer_rule = "욕설 실력으로 판정"
+    else:
+        title = "🔔 칸타 시작!"
+        body = (
             f"지금부터 **{minutes}분** 동안 타자를 칩니다. 시간이 끝나면 봇이 **컷!**을 외치고 바로 판정합니다.\n"
             "끝나기 전에는 `/판결`로 판정할 수 없습니다.\n\n"
             "**칸타 규칙:** 욕설은 허용(감점 없음) · 과거 언급(아까, 지난번, 예전 등)은 금지(어기면 즉시 실격)"
+        )
+        footer_rule = "욕설 허용 · 과거 언급 실격"
+    embed = discord.Embed(
+        title=title,
+        description=(
+            f"{_versus_text(match)}\n"
+            f"**주제:** {topic}\n\n"
+            f"{body}"
         ),
         color=discord.Color.green(),
     )
@@ -437,16 +473,15 @@ def _kanta_start_embed(match: Match, minutes: int) -> discord.Embed:
         inline=True,
     )
     embed.add_field(name="중단", value="참가자는 `/키배취소`", inline=True)
-    embed.set_footer(
-        text=f"{_judge_mode_text(_guild_id_of(match.channel))} · 욕설·인신공격·도배는 감점됩니다."
-    )
+    embed.set_footer(text=f"{_judge_mode_text(_guild_id_of(match.channel))} · {footer_rule}")
     return embed
 
 
 def _kanta_cancelled_embed(match: Match) -> discord.Embed:
+    label = _KIND_LABELS.get(match.kind, "칸타")
     return discord.Embed(
-        title="🛑 칸타 취소됨",
-        description="참가자가 칸타를 취소했습니다. 판정하지 않습니다.",
+        title=f"🛑 {label} 취소됨",
+        description=f"참가자가 {label}를 취소했습니다. 판정하지 않습니다.",
         color=discord.Color.dark_gray(),
     )
 
@@ -461,21 +496,17 @@ def _style_summary(style: StyleReport) -> str:
     return f"💢 장애타 우세 ({style.dominant_percent}%)"
 
 
-def _side_field_value(side: SideScore, ai_side: AISide | None = None) -> str:
+def _side_field_value(side: SideScore, ai_side: AISide | None = None, *, jangae: bool = False) -> str:
     c = ai_side.categories if ai_side is not None else side.categories
     total = ai_side.total if ai_side is not None else side.total
     lines: list[str] = []
     if side.disqualified:
         lines.append("🚫 **실격** — 과거 언급 금지 위반")
         lines.append("")
-    lines += [
-        f"🧠 논리력 **{c['논리력']:.1f}**/{CATEGORY_MAX['논리력']}",
-        f"📎 근거력 **{c['근거력']:.1f}**/{CATEGORY_MAX['근거력']}",
-        f"🔁 반박력 **{c['반박력']:.1f}**/{CATEGORY_MAX['반박력']}",
-        f"🙇 태도 **{c['태도']:.1f}**/{CATEGORY_MAX['태도']}",
-        f"✍️ 성실도 **{c['성실도']:.1f}**/{CATEGORY_MAX['성실도']}",
-        "",
-    ]
+    for label, value in c.items():
+        emoji, maximum = _CATEGORY_DISPLAY.get(label, ("•", 0))
+        lines.append(f"{emoji} {label} **{value:.1f}**/{maximum}")
+    lines.append("")
     if side.message_count == 0:
         lines.append("총점 **0.0점** · 발언 없음 (기권)")
     else:
@@ -495,7 +526,8 @@ def _side_field_value(side: SideScore, ai_side: AISide | None = None) -> str:
     if best_line:
         lines.append(f"💬 베스트 발언: \"{_shorten(best_line, 90)}\"")
     if ai_side is None and side.notes:
-        lines.append("⚠️ 감점: " + ", ".join(side.notes))
+        prefix = "📝 " if jangae else "⚠️ 감점: "
+        lines.append(prefix + ", ".join(side.notes))
     return "\n".join(lines)
 
 
@@ -531,19 +563,22 @@ def _verdict_embed(
     if ai is not None and ai.highlight:
         description += f"\n🎯 한 방: {_ai_text(ai.highlight, 250)}"
 
+    kind_label = _KIND_LABELS.get(match.kind, "키배")
+    title = f"⚖️ {kind_label} 판결 · 🤖 AI 심판" if ai is not None else f"⚖️ {kind_label} 판결"
+    is_jangae = match.kind == "jangae"
     embed = discord.Embed(
-        title="⚖️ 키배 판결 · 🤖 AI 심판" if ai is not None else "⚖️ 키배 판결",
+        title=title,
         description=description,
         color=discord.Color.gold(),
     )
     embed.add_field(
         name=f"{marks[0]} {_side_title(match, 0)}",
-        value=_side_field_value(verdict.a, ai.a if ai is not None else None),
+        value=_side_field_value(verdict.a, ai.a if ai is not None else None, jangae=is_jangae),
         inline=False,
     )
     embed.add_field(
         name=f"{marks[1]} {_side_title(match, 1)}",
-        value=_side_field_value(verdict.b, ai.b if ai is not None else None),
+        value=_side_field_value(verdict.b, ai.b if ai is not None else None, jangae=is_jangae),
         inline=False,
     )
     if ai is not None:
@@ -572,6 +607,7 @@ def _settings_embed(settings: GuildSettings) -> discord.Embed:
     embed = discord.Embed(title="⚙️ 서버 설정", color=discord.Color.blurple())
     embed.add_field(name="기록 채널", value=record, inline=True)
     embed.add_field(name="칸타 기본 시간", value=f"{settings.kanta_minutes}분", inline=True)
+    embed.add_field(name="장애타 기본 시간", value=f"{settings.jangae_minutes}분", inline=True)
     embed.add_field(
         name="키배 제한 시간",
         value=(
@@ -596,10 +632,12 @@ def _settings_embed(settings: GuildSettings) -> discord.Embed:
 
 def _status_embed(match: Match) -> discord.Embed:
     guild_id = _guild_id_of(match.channel)
-    rules = _rules_for_guild(guild_id, kanta=match.kind == "kanta")
+    rules = _rules_for_guild(
+        guild_id, kanta=match.kind == "kanta", jangae=match.kind == "jangae"
+    )
     now = time.time()
-    if match.kind == "kanta":
-        title = "📋 칸타 현황"
+    if match.kind in TIMED_KINDS:
+        title = f"📋 {_KIND_LABELS[match.kind]} 현황"
         state = "시작 대기 중" if now < match.record_from else "진행 중"
     else:
         title = "📋 팀전 현황" if match.team_battle else "📋 키배 현황"
@@ -806,13 +844,14 @@ def _guild_id_of(channel: object) -> int:
     return int(getattr(guild, "id", 0) or 0)
 
 
-def _rules_for_guild(guild_id: int, *, kanta: bool = False) -> JudgeRules:
+def _rules_for_guild(guild_id: int, *, kanta: bool = False, jangae: bool = False) -> JudgeRules:
     settings = storage().get_settings(guild_id)
     return JudgeRules(
         banned_words=settings.banned_words,
         profanity_penalty=settings.profanity_penalty,
-        allow_profanity=kanta,
+        allow_profanity=kanta or jangae,
         forbid_past=kanta,
+        jangae=jangae,
     )
 
 
@@ -826,7 +865,8 @@ async def _judge_match(match: Match) -> tuple[Verdict, AIVerdict | None, bool]:
     guild_id = _guild_id_of(match.channel)
     settings = storage().get_settings(guild_id)
     is_kanta = match.kind == "kanta"
-    rules = _rules_for_guild(guild_id, kanta=is_kanta)
+    is_jangae = match.kind == "jangae"
+    rules = _rules_for_guild(guild_id, kanta=is_kanta, jangae=is_jangae)
     verdict = judge(entries_a, entries_b, rules=rules)
     config = _ai_config_for(settings)
     if config is None:
@@ -842,6 +882,7 @@ async def _judge_match(match: Match) -> tuple[Verdict, AIVerdict | None, bool]:
             entries_b,
             banned_words=settings.banned_words,
             kanta=is_kanta,
+            jangae=is_jangae,
         )
     except Exception as exc:  # AIJudgeError를 포함해 어떤 실패든 규칙 기반으로 대체
         print(f"[AI] 판정에 실패해 규칙 기반으로 대체합니다: {exc}")
@@ -879,7 +920,9 @@ def _record_stats(match: Match, verdict: Verdict, ai: AIVerdict | None) -> None:
     if not guild_id:
         return
     winner = ai.winner if ai is not None else verdict.winner
-    rules = _rules_for_guild(guild_id, kanta=match.kind == "kanta")
+    rules = _rules_for_guild(
+        guild_id, kanta=match.kind == "kanta", jangae=match.kind == "jangae"
+    )
     results: list[PlayerResult] = []
     for side, (rule_side, ai_side) in enumerate(
         ((verdict.a, ai.a if ai is not None else None), (verdict.b, ai.b if ai is not None else None))
@@ -987,7 +1030,7 @@ def _record_history(match: Match, verdict: Verdict, ai: AIVerdict | None) -> Non
     guild_id = _guild_id_of(match.channel)
     if not guild_id:
         return
-    kind = "team" if match.team_battle else ("kanta" if match.kind == "kanta" else "keybae")
+    kind = "team" if match.team_battle else match.kind
     record = MatchRecord(
         recorded_at=time.time(),
         kind=kind,
@@ -1208,10 +1251,11 @@ async def _run_kanta(
         delay = match.ends_at - time.time()
         if delay > 0:
             await asyncio.sleep(delay)
+        label = _KIND_LABELS.get(match.kind, "칸타")
         await _conclude(
             match,
-            "⏰ **컷!** 칸타가 끝났습니다. 지금부터 판정합니다.",
-            "⏰ **컷!** 칸타가 끝났습니다. 양쪽 모두 발언이 없어 판정 없이 종료합니다.",
+            f"⏰ **컷!** {label}가 끝났습니다. 지금부터 판정합니다.",
+            f"⏰ **컷!** {label}가 끝났습니다. 양쪽 모두 발언이 없어 판정 없이 종료합니다.",
             fallback,
         )
     except asyncio.CancelledError:
@@ -1230,7 +1274,7 @@ async def _begin_from_challenge(challenge: Challenge, interaction: discord.Inter
     teams = ((challenge.challenger,), (challenge.opponent,))
     fallback = _followup_sender(interaction)
     await _warn_missing_permissions(interaction, channel)
-    if challenge.kind == "kanta":
+    if challenge.kind in TIMED_KINDS:
         minutes = challenge.minutes
         start_at = now + COUNTDOWN_SECONDS
         match = Match(
@@ -1239,7 +1283,7 @@ async def _begin_from_challenge(challenge: Challenge, interaction: discord.Inter
             topic=challenge.topic,
             started_at=start_at,
             ends_at=start_at + minutes * 60,
-            kind="kanta",
+            kind=challenge.kind,
             record_from=start_at,
             duration_minutes=minutes,
             fallback=fallback,
@@ -1382,6 +1426,40 @@ async def kanta_start(
     )
 
 
+@bot.tree.command(name="장애타", description="장애타 도전장을 보냅니다. 상대가 수락하면 카운트다운 뒤 시작합니다.")
+@app_commands.describe(
+    상대="맞붙을 상대",
+    주제="키배 주제 (선택)",
+    시간="진행 시간(분). 1~10분, 비우면 서버 설정(기본 3분)",
+)
+@app_commands.guild_only()
+async def jangae_start(
+    interaction: discord.Interaction,
+    상대: discord.Member,
+    주제: str | None = None,
+    시간: int | None = None,
+) -> None:
+    channel, error = _validate_start(interaction, 상대)
+    if error:
+        await interaction.response.send_message(error, ephemeral=True)
+        return
+    if 시간 is not None and not 1 <= 시간 <= KANTA_MAX_MINUTES:
+        await interaction.response.send_message(
+            f"시간은 1분에서 {KANTA_MAX_MINUTES}분 사이로 정해 주세요.", ephemeral=True
+        )
+        return
+    minutes = 시간 if 시간 is not None else storage().get_settings(interaction.guild_id or 0).jangae_minutes
+    await _send_challenge(
+        interaction,
+        channel,
+        challenger=interaction.user,
+        opponent=상대,
+        kind="jangae",
+        topic=주제,
+        minutes=minutes,
+    )
+
+
 @bot.tree.command(name="팀전", description="팀을 나눠 키배를 바로 시작합니다. (최대 3:3)")
 @app_commands.describe(
     상대1="B팀(상대팀) 첫 번째 멤버",
@@ -1450,9 +1528,10 @@ async def kb_judge(interaction: discord.Interaction) -> None:
     if match is None:
         await interaction.response.send_message("이 채널에는 진행 중인 키배가 없습니다.", ephemeral=True)
         return
-    if match.kind == "kanta":
+    if match.kind in TIMED_KINDS:
+        label = _KIND_LABELS[match.kind]
         await interaction.response.send_message(
-            "칸타는 정해진 시간이 끝나면 자동으로 판정합니다. 중단하려면 참가자가 `/키배취소`를 입력하세요.",
+            f"{label}는 정해진 시간이 끝나면 자동으로 판정합니다. 중단하려면 참가자가 `/키배취소`를 입력하세요.",
             ephemeral=True,
         )
         return
@@ -1481,9 +1560,12 @@ async def kb_cancel(interaction: discord.Interaction) -> None:
             await interaction.response.send_message("키배 참가자만 취소할 수 있습니다.", ephemeral=True)
             return
         _finish(match)
-        text = "🛑 칸타가 취소되었습니다." if match.kind == "kanta" else "🛑 키배가 취소되었습니다."
+        if match.kind in TIMED_KINDS:
+            text = f"🛑 {_KIND_LABELS[match.kind]}가 취소되었습니다."
+        else:
+            text = "🛑 키배가 취소되었습니다."
         await interaction.response.send_message(text)
-        if match.kind == "kanta" and match.panel is not None:
+        if match.kind in TIMED_KINDS and match.panel is not None:
             try:
                 await match.panel.edit(embed=_kanta_cancelled_embed(match))
             except discord.HTTPException:
@@ -1626,13 +1708,18 @@ HELP_SECTIONS: tuple[tuple[str, str], ...] = (
         "칸타에서는 욕설이 허용이고, 과거 언급은 즉시 실격입니다.",
     ),
     (
+        "💢 장애타",
+        "`/장애타 상대 [주제] [시간]` — 수락하면 3-2-1 카운트다운 뒤 시작하고, 시간(1~10분)이 끝나면 자동으로 판정합니다. "
+        "욕설은 허용이고, 욕설을 얼마나 잘하는지(욕설력·화력·독창성·성실도)로 판정합니다.",
+    ),
+    (
         "👥 팀전",
         "`/팀전 상대1 [상대2] [상대3] [팀원1] [팀원2] [주제]` — 팀을 나눠 바로 시작합니다. (최대 3:3)",
     ),
     (
         "⚖️ 판결 · 취소 · 현황",
         "`/판결` — 키배를 끝내고 판정합니다.\n"
-        "`/키배취소` — 참가자가 진행 중인 키배·칸타·도전장을 취소합니다.\n"
+        "`/키배취소` — 참가자가 진행 중인 키배·칸타·장애타·도전장을 취소합니다.\n"
         "`/현황` — 남은 시간, 발언 수, 현재 점수를 보여 줍니다.",
     ),
     (
@@ -1644,7 +1731,7 @@ HELP_SECTIONS: tuple[tuple[str, str], ...] = (
     ),
     (
         "⚙️ 설정 (관리자)",
-        "`/설정` — 기록 채널, 칸타 시간, 키배 제한 시간, 금지어, 욕설 감점, AI 키·모델을 바꿉니다. "
+        "`/설정` — 기록 채널, 칸타·장애타 시간, 키배 제한 시간, 금지어, 욕설 감점, AI 키·모델을 바꿉니다. "
         "AI 키는 Gemini(`AIza...`), OpenRouter(`sk-or-...`), NVIDIA(`nvapi-...`)를 지원합니다.",
     ),
 )
@@ -1714,6 +1801,7 @@ async def kb_diag(interaction: discord.Interaction) -> None:
     기록채널="판정 결과를 따로 남길 채널",
     기록끄기="기록 채널 저장을 끕니다",
     칸타시간="칸타 기본 시간(분), 1~10",
+    장애타시간="장애타 기본 시간(분), 1~10",
     매치시간="키배 제한 시간(분), 1~120. 0이면 기본값",
     금지어="쉼표로 구분한 금지어 목록. '없음'이면 비웁니다",
     욕설감점="욕설·금지어 1회당 태도 감점 (0~5, 기본 3)",
@@ -1728,6 +1816,7 @@ async def kb_settings(
     기록채널: discord.TextChannel | None = None,
     기록끄기: bool = False,
     칸타시간: int | None = None,
+    장애타시간: int | None = None,
     매치시간: int | None = None,
     금지어: str | None = None,
     욕설감점: float | None = None,
@@ -1757,6 +1846,14 @@ async def kb_settings(
             return
         settings.kanta_minutes = 칸타시간
         changed.append(f"칸타 기본 시간 → {칸타시간}분")
+    if 장애타시간 is not None:
+        if not 1 <= 장애타시간 <= KANTA_MAX_MINUTES:
+            await interaction.response.send_message(
+                f"장애타 시간은 1분에서 {KANTA_MAX_MINUTES}분 사이로 정해 주세요.", ephemeral=True
+            )
+            return
+        settings.jangae_minutes = 장애타시간
+        changed.append(f"장애타 기본 시간 → {장애타시간}분")
     if 매치시간 is not None:
         if not 0 <= 매치시간 <= MATCH_MAX_MINUTES:
             await interaction.response.send_message(
