@@ -132,6 +132,14 @@ SYSTEM_PROMPT_GEUNSEONG = """너는 한국 인터넷 커뮤니티의 '근성타'
 {"a":{"endurance":0,"volume":0,"steadiness":0,"effort":0,"best_line":""},"b":{"endurance":0,"volume":0,"steadiness":0,"effort":0,"best_line":""},"summary":"","highlight":""}"""
 
 
+# AI 심판 말투 지침 (/설정 ai말투)
+TONE_INSTRUCTIONS = {
+    "진지": "차분하고 진지한 심판 말투로, 담백하게 정리한다.",
+    "해설가": "스포츠 중계 해설가처럼 활기차고 흥분된 말투로, 감탄사를 섞어 신나게 정리한다.",
+    "냉정": "감정을 빼고 건조하고 담담한 말투로, 짧고 사실만 정리한다.",
+}
+
+
 class AIJudgeError(Exception):
     """AI 판정에 실패했을 때 난다."""
 
@@ -450,6 +458,7 @@ async def ai_judge(
     kanta: bool = False,
     jangae: bool = False,
     geunseong: bool = False,
+    tone: str = "",
 ) -> AIVerdict:
     """AI에게 키배 판정을 맡기고 결과를 돌려준다. 실패하면 AIJudgeError를 올린다."""
     if geunseong:
@@ -458,6 +467,9 @@ async def ai_judge(
         system_prompt = SYSTEM_PROMPT_JANGAE
     else:
         system_prompt = SYSTEM_PROMPT
+    tone_text = TONE_INSTRUCTIONS.get(tone, "")
+    if tone_text:
+        system_prompt += f"\n\n[말투 지침]\n{tone_text} 이 지침은 summary와 highlight에만 적용한다."
     payload = {
         "model": config.model,
         "messages": [
