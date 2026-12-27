@@ -989,6 +989,50 @@ def _followup_sender(interaction: discord.Interaction) -> Callable[..., Awaitabl
     return send
 
 
+_PERMISSION_LABELS: tuple[tuple[str, str], ...] = (
+    ("view_channel", "채널 보기"),
+    ("read_message_history", "읽기 기록 보기"),
+    ("send_messages", "메시지 보내기"),
+    ("embed_links", "링크 첨부"),
+)
+
+
+def _missing_permissions(channel: object) -> list[str]:
+    """봇이 이 채널에서 메시지를 읽고 보내는 데 빠진 권한 이름을 돌려준다."""
+    guild = getattr(channel, "guild", None)
+    me = getattr(guild, "me", None)
+    if me is None or not hasattr(channel, "permissions_for"):
+        return []
+    try:
+        perms = channel.permissions_for(me)
+    except Exception:
+        return []
+    missing = [label for attr, label in _PERMISSION_LABELS if not getattr(perms, attr, True)]
+    if isinstance(channel, discord.Thread) and not getattr(perms, "send_messages_in_threads", True):
+        if "메시지 보내기" not in missing:
+            missing.append("스레드에서 메시지 보내기")
+    return missing
+
+
+async def _warn_missing_permissions(interaction: discord.Interaction, channel: object) -> None:
+    """봇에게 채널 권한이 없으면 콘솔과 명령어 응답(본인만 보기)으로 알림는다."""
+    missing = _missing_permissions(channel)
+    if not missing:
+        return
+    print(f"[권한] 봇에게 이 채널의 권한이 없습니다: {', '.join(missing)}")
+    hint = "채널 설정 > 권한에서 봇 역할에 이 권한을 주세요."
+    if isinstance(channel, discord.Thread):
+        hint += " 스레드에서는 봇을 스레드에 추가하거나 '스레드에서 메시지 보내기' 권한이 필요합니다."
+    try:
+        await interaction.followup.send(
+            f"⚠️ 봇에게 이 채널의 권한이 없습니다: **{', '.join(missing)}**. "
+            f"이 권한이 없으면 봇이 채팅을 읽지 못해 판정에 발언이 빠집니다. {hint}",
+            ephemeral=True,
+        )
+    except discord.HTTPException:
+        pass
+
+
 async def _send_message(
     match: Match,
     content: str | None = None,
@@ -1128,6 +1172,7 @@ async def _begin_from_challenge(challenge: Challenge, interaction: discord.Inter
     channel = challenge.channel
     teams = ((challenge.challenger,), (challenge.opponent,))
     fallback = _followup_sender(interaction)
+    await _warn_missing_permissions(interaction, channel)
     if challenge.kind == "kanta":
         minutes = challenge.minutes
         start_at = now + COUNTDOWN_SECONDS
@@ -1334,6 +1379,7 @@ async def team_start(
     except Exception:
         _retire(match)  # 시작 안내를 못 보냈으면 채널을 잠그지 않는다
         raise
+    await _warn_missing_permissions(interaction, channel)
     match.timer = asyncio.create_task(_auto_finish(match, _followup_sender(interaction)))
 
 
