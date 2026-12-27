@@ -85,7 +85,7 @@ AI 키를 설정하면 `/판결`, 키배 자동 마감, 칸타 컷 때 규칙 �
 디스코드 안에서도 키를 넣을 수 있습니다. 서버 관리자가 `/설정 ai키:<키>`를 입력하면 그 서버에서만 AI 심판이 켜집니다. 키 앞부분으로 제공자를 알아냅니다. Gemini 키는 `AIza...`, OpenRouter 키는 `sk-or-...`, NVIDIA 키는 `nvapi-...`로 시작해야 합니다.
 
 - 디스코드 규칙상 옵션 이름에는 영문 대문자를 쓸 수 없어 옵션 이름은 `ai키`, `ai모델`(소문자)입니다.
-- 기본 모델은 Gemini `gemini-flash-latest`, OpenRouter `openrouter/free`, NVIDIA `z-ai/glm-5.3-flash`입니다. `/설정 ai모델`로 바꿀 수 있습니다.
+- 기본 모델은 Gemini `gemini-flash-latest`, OpenRouter `openrouter/free`, NVIDIA `qwen/qwen4-35b-a3b`입니다. `/설정 ai모델`로 바꿀 수 있습니다.
 - NVIDIA 무료 티어는 시험·평가용이고 모델이 자주 바뀝니다. 모델이 은퇴하면 AI 호출이 실패해 규칙 기반 판정으로 대체되니, 그때 `/설정 ai모델`로 현재 모델을 넣으세요.
 
 - 서버 키가 있으면 환경 변수 키보다 먼저 씁니다. 서버 키가 없으면 환경 변수 설정을 씁니다.

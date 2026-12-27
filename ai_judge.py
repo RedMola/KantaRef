@@ -25,7 +25,7 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 DEFAULT_GEMINI_MODEL = "gemini-flash-latest"
 DEFAULT_OPENROUTER_MODEL = "openrouter/free"
-DEFAULT_NVIDIA_MODEL = "z-ai/glm-5.3-flash"
+DEFAULT_NVIDIA_MODEL = "qwen/qwen4-35b-a3b"
 
 PROVIDER_DEFAULTS = {
     "gemini": (GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL),
@@ -228,7 +228,9 @@ async def _chat(config: AIConfig, payload: dict) -> str:
                 retry_payload = {k: v for k, v in payload.items() if k != "response_format"}
                 status, text = await _post(session, url, headers, retry_payload)
     except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-        raise AIJudgeError("AI 서버에 연결하지 못했습니다.") from exc
+        # 원인(시간 초과, 연결 거부 등)을 로그에 남긴다. 키는 넣지 않는다.
+        detail = str(exc).strip() or type(exc).__name__
+        raise AIJudgeError(f"AI 서버에 연결하지 못했습니다. ({type(exc).__name__}: {detail[:120]})") from exc
 
     if status != 200:
         raise AIJudgeError(f"AI API 오류 (HTTP {status}): {_normalize(text)[:200]}")
@@ -368,6 +370,7 @@ async def ai_judge(
             },
         ],
         "temperature": 0.4,
+        "max_tokens": 2000,
         "response_format": {"type": "json_object"},
     }
     content = await _chat(config, payload)
