@@ -136,6 +136,7 @@ class Match:
     finished: bool = False
     timer: asyncio.Task[None] | None = None
     panel: discord.Message | None = None  # 칸타 카운트다운·시작 안내 메시지
+    fallback_warned: bool = False  # 채널 권한 부족 안내를 이미 찍었는지
 
     def __post_init__(self) -> None:
         if not self.record_from:
@@ -658,7 +659,7 @@ class ChallengeView(discord.ui.View):
         challenges.pop(c.channel.id, None)
         self.stop()
         await interaction.response.edit_message(embed=_accepted_embed(c), view=None)
-        await _begin_from_challenge(c)
+        await _begin_from_challenge(c, interaction)
 
     async def _decline(self, interaction: discord.Interaction) -> None:
         c = self.challenge
@@ -979,21 +980,72 @@ def _record_history(match: Match, verdict: Verdict, ai: AIVerdict | None) -> Non
         traceback.print_exc()
 
 
-async def _conclude(match: Match, cut_text: str, empty_text: str) -> None:
+def _followup_sender(interaction: discord.Interaction) -> Callable[..., Awaitable[object]]:
+    """상호작용 응답(웹훅)으로 채널에 메시지를 보내는 함수. 보낸 메시지를 돌려받는다."""
+
+    async def send(**kwargs: object) -> object:
+        return await interaction.followup.send(wait=True, **kwargs)
+
+    return send
+
+
+async def _send_message(
+    match: Match,
+    content: str | None = None,
+    *,
+    embed: discord.Embed | None = None,
+    view: discord.ui.View | None = None,
+    fallback: Callable[..., Awaitable[object]] | None = None,
+) -> object | None:
+    """채널에 메시지를 보낸다.
+
+    봇이 그 채널에 직접 보낼 권한이 없으면(403) 상호작용 응답(웹훅)으로 대신 보낸다.
+    """
+    try:
+        return await match.channel.send(content=content, embed=embed, view=view)
+    except discord.Forbidden:
+        if fallback is None:
+            raise
+        if not match.fallback_warned:
+            match.fallback_warned = True
+            print(
+                "[권한] 봇이 채널에 직접 메시지를 보낼 수 없어 상호작용 응답으로 대신 보냅니다. "
+                "봇에게 '채널 보기', '메시지 보내기', '링크 첨부' 권한을 주세요."
+            )
+        return await fallback(content=content, embed=embed, view=view)
+
+
+async def _conclude(
+    match: Match,
+    cut_text: str,
+    empty_text: str,
+    fallback: Callable[..., Awaitable[object]] | None = None,
+) -> None:
     """키배를 끝내고 판정 결과를 보낸다. 양쪽 발언이 없으면 판정 없이 끝낸다."""
     _retire(match)
     entries_a = match.side_entries(0)
     entries_b = match.side_entries(1)
     if not entries_a and not entries_b:
-        await match.channel.send(empty_text)
+        await _send_message(match, empty_text, fallback=fallback)
         return
     if cut_text:
-        await match.channel.send(cut_text)
+        await _send_message(match, cut_text, fallback=fallback)
     verdict, ai, ai_failed = await _judge_match(match)
-    await _publish_verdict(match.channel.send, match, verdict, ai, ai_failed)
+
+    async def publish_send(
+        content: str | None = None,
+        *,
+        embed: discord.Embed | None = None,
+        view: discord.ui.View | None = None,
+    ) -> object | None:
+        return await _send_message(match, content, embed=embed, view=view, fallback=fallback)
+
+    await _publish_verdict(publish_send, match, verdict, ai, ai_failed)
 
 
-async def _auto_finish(match: Match) -> None:
+async def _auto_finish(
+    match: Match, fallback: Callable[..., Awaitable[object]] | None = None
+) -> None:
     """키배 제한 시간이 끝나면 자동으로 판정한다."""
     try:
         delay = match.ends_at - time.time()
@@ -1003,6 +1055,7 @@ async def _auto_finish(match: Match) -> None:
             match,
             "",
             "⏰ 키배 시간이 끝났습니다. 양쪽 모두 발언이 없어 판정 없이 종료합니다.",
+            fallback,
         )
     except asyncio.CancelledError:
         raise
@@ -1013,7 +1066,12 @@ async def _auto_finish(match: Match) -> None:
             _retire(match)
 
 
-async def _run_kanta(match: Match, panel: discord.Message, minutes: int) -> None:
+async def _run_kanta(
+    match: Match,
+    panel: discord.Message,
+    minutes: int,
+    fallback: Callable[..., Awaitable[object]] | None = None,
+) -> None:
     """카운트다운 뒤 칸타를 시작하고, 시간이 끝나면 컷을 외치고 자동으로 판정한다."""
     try:
         # 3-2-1 카운트다운 (처음 "3"은 안내 임베드로 이미 보여 준다)
@@ -1036,7 +1094,7 @@ async def _run_kanta(match: Match, panel: discord.Message, minutes: int) -> None
             delay = (match.ends_at - threshold) - time.time()
             if delay > 0:
                 await asyncio.sleep(delay)
-            await match.channel.send(f"⏳ **{label}** 남았습니다!")
+            await _send_message(match, f"⏳ **{label}** 남았습니다!", fallback=fallback)
 
         delay = match.ends_at - time.time()
         if delay > 0:
@@ -1045,6 +1103,7 @@ async def _run_kanta(match: Match, panel: discord.Message, minutes: int) -> None
             match,
             "⏰ **컷!** 칸타가 끝났습니다. 지금부터 판정합니다.",
             "⏰ **컷!** 칸타가 끝났습니다. 양쪽 모두 발언이 없어 판정 없이 종료합니다.",
+            fallback,
         )
     except asyncio.CancelledError:
         raise
@@ -1055,11 +1114,12 @@ async def _run_kanta(match: Match, panel: discord.Message, minutes: int) -> None
             _retire(match)
 
 
-async def _begin_from_challenge(challenge: Challenge) -> None:
+async def _begin_from_challenge(challenge: Challenge, interaction: discord.Interaction) -> None:
     """수락된 도전장으로 실제 키배·칸타를 시작한다."""
     now = time.time()
     channel = challenge.channel
     teams = ((challenge.challenger,), (challenge.opponent,))
+    fallback = _followup_sender(interaction)
     if challenge.kind == "kanta":
         minutes = challenge.minutes
         start_at = now + COUNTDOWN_SECONDS
@@ -1075,9 +1135,11 @@ async def _begin_from_challenge(challenge: Challenge) -> None:
         )
         matches[channel.id] = match
         try:
-            panel = await channel.send(embed=_countdown_embed(match, COUNTDOWN_SECONDS))
-            match.panel = panel
-            match.timer = asyncio.create_task(_run_kanta(match, panel, minutes))
+            panel = await _send_message(
+                match, embed=_countdown_embed(match, COUNTDOWN_SECONDS), fallback=fallback
+            )
+            match.panel = panel  # type: ignore[assignment]
+            match.timer = asyncio.create_task(_run_kanta(match, panel, minutes, fallback))  # type: ignore[arg-type]
         except Exception:
             _retire(match)  # 시작 안내를 못 보냈으면 채널을 잠그지 않는다
             traceback.print_exc()
@@ -1092,8 +1154,8 @@ async def _begin_from_challenge(challenge: Challenge) -> None:
     )
     matches[channel.id] = match
     try:
-        await channel.send(embed=_start_embed(match))
-        match.timer = asyncio.create_task(_auto_finish(match))
+        await _send_message(match, embed=_start_embed(match), fallback=fallback)
+        match.timer = asyncio.create_task(_auto_finish(match, fallback))
     except Exception:
         _retire(match)
         traceback.print_exc()
@@ -1264,7 +1326,7 @@ async def team_start(
     except Exception:
         _retire(match)  # 시작 안내를 못 보냈으면 채널을 잠그지 않는다
         raise
-    match.timer = asyncio.create_task(_auto_finish(match))
+    match.timer = asyncio.create_task(_auto_finish(match, _followup_sender(interaction)))
 
 
 @bot.tree.command(name="판결", description="진행 중인 키배를 끝내고 승자를 가립니다.")

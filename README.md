@@ -141,6 +141,8 @@ AI 호출이 실패하면 규칙 기반 판정으로 자동 대체하고, 결과
 2. **Bot** 탭에서 **Reset Token**을 눌러 토큰을 복사합니다.
 3. 같은 탭에서 **Message Content Intent**를 켜고 저장합니다. (메시지 내용을 읽는 데 필요)
 4. **OAuth2 > URL Generator**에서 `bot`, `applications.commands`를 고르고, 권한은 `View Channels`, `Send Messages`, `Embed Links`, `Read Message History`를 줍니다. 만든 URL로 봇을 서버에 초대합니다.
+   - 스레드에서도 쓰려면 봇 역할에 `Send Messages in Threads`(스레드에서 메시지 보내기) 권한도 주세요.
+   - 채널에 직접 메시지를 보낼 권한이 없으면 봇이 명령어 응답으로 메시지를 대신 보냅니다. 이때 콘솔에 `[권한]` 안내가 나옵니다.
 5. `.env.example`을 `.env`로 복사하고 `BOT_TOKEN`에 토큰을 넣습니다. `GUILD_ID`에 테스트할 서버 ID를 넣으면 명령어가 바로 등록됩니다. AI 판정을 쓸 거면 위 'AI 심판' 항목의 키도 함께 넣습니다.
 
 ## 실행
