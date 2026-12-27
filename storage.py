@@ -15,6 +15,9 @@ class GuildSettings:
     kanta_minutes: int = 3
     profanity_penalty: float = 3.0
     banned_words: tuple[str, ...] = ()
+    ai_api_key: str = ""  # /설정에서 넣은 서버 전용 AI 키 (없으면 환경 변수 설정 사용)
+    ai_provider: str = ""  # "gemini" | "openrouter"
+    ai_model: str = ""  # 비우면 제공자 기본 모델
 
 
 @dataclass
@@ -66,7 +69,10 @@ class Storage:
                 record_channel_id INTEGER,
                 kanta_minutes INTEGER NOT NULL DEFAULT 3,
                 profanity_penalty REAL NOT NULL DEFAULT 3.0,
-                banned_words TEXT NOT NULL DEFAULT ''
+                banned_words TEXT NOT NULL DEFAULT '',
+                ai_api_key TEXT NOT NULL DEFAULT '',
+                ai_provider TEXT NOT NULL DEFAULT '',
+                ai_model TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS stats (
                 guild_id INTEGER NOT NULL,
@@ -83,6 +89,13 @@ class Storage:
             );
             """
         )
+        # 예전 DB에는 AI 칸이 없으므로 없으면 붙인다.
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(settings)")}
+        for column in ("ai_api_key", "ai_provider", "ai_model"):
+            if column not in columns:
+                self.conn.execute(
+                    f"ALTER TABLE settings ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
+                )
         self.conn.commit()
 
     def close(self) -> None:
@@ -101,19 +114,26 @@ class Storage:
             kanta_minutes=int(row["kanta_minutes"]),
             profanity_penalty=float(row["profanity_penalty"]),
             banned_words=banned,
+            ai_api_key=str(row["ai_api_key"]),
+            ai_provider=str(row["ai_provider"]),
+            ai_model=str(row["ai_model"]),
         )
 
     def save_settings(self, guild_id: int, settings: GuildSettings) -> None:
         self.conn.execute(
             """
-            INSERT INTO settings
-                (guild_id, record_channel_id, kanta_minutes, profanity_penalty, banned_words)
-            VALUES (?, ?, ?, ?, ?)
+                            INSERT INTO settings
+                (guild_id, record_channel_id, kanta_minutes, profanity_penalty, banned_words,
+                 ai_api_key, ai_provider, ai_model)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET
                 record_channel_id = excluded.record_channel_id,
                 kanta_minutes = excluded.kanta_minutes,
                 profanity_penalty = excluded.profanity_penalty,
-                banned_words = excluded.banned_words
+                banned_words = excluded.banned_words,
+                ai_api_key = excluded.ai_api_key,
+                ai_provider = excluded.ai_provider,
+                ai_model = excluded.ai_model
             """,
             (
                 guild_id,
@@ -121,6 +141,9 @@ class Storage:
                 settings.kanta_minutes,
                 settings.profanity_penalty,
                 ",".join(settings.banned_words),
+                settings.ai_api_key,
+                settings.ai_provider,
+                settings.ai_model,
             ),
         )
         self.conn.commit()

@@ -26,7 +26,17 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
-from ai_judge import AIConfig, AISide, AIVerdict, ai_judge, resolve_config
+from ai_judge import (
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_OPENROUTER_MODEL,
+    GEMINI_BASE_URL,
+    OPENROUTER_BASE_URL,
+    AIConfig,
+    AISide,
+    AIVerdict,
+    ai_judge,
+    resolve_config,
+)
 from judge import (
     CATEGORY_MAX,
     Entry,
@@ -42,8 +52,37 @@ from storage import GuildSettings, PlayerResult, Storage
 
 load_dotenv()
 
-# AI 키가 설정돼 있으면 AI가 판정하고, 없으면 규칙 기반으로만 판정한다.
+# 환경 변수에 AI 키가 있으면 기본으로 AI가 판정하고, 없으면 규칙 기반으로 판정한다.
+# 서버 관리자가 /설정에서 넣은 서버 키가 있으면 그 키를 먼저 쓴다.
 AI_CONFIG: AIConfig | None = resolve_config()
+
+
+def _ai_config_for(settings: GuildSettings) -> AIConfig | None:
+    """서버 설정 기준으로 쓸 AI 설정을 고른다. 서버 키가 없으면 환경 변수 설정을 쓴다."""
+    if settings.ai_api_key and settings.ai_provider == "gemini":
+        model = settings.ai_model or DEFAULT_GEMINI_MODEL
+        return AIConfig("gemini", settings.ai_api_key, GEMINI_BASE_URL, model)
+    if settings.ai_api_key and settings.ai_provider == "openrouter":
+        model = settings.ai_model or DEFAULT_OPENROUTER_MODEL
+        return AIConfig("openrouter", settings.ai_api_key, OPENROUTER_BASE_URL, model)
+    if AI_CONFIG is None:
+        return None
+    if settings.ai_model:
+        return AIConfig(AI_CONFIG.provider, AI_CONFIG.api_key, AI_CONFIG.base_url, settings.ai_model)
+    return AI_CONFIG
+
+
+def _ai_config_for_guild(guild_id: int) -> AIConfig | None:
+    return _ai_config_for(storage().get_settings(guild_id))
+
+
+def _detect_provider(api_key: str) -> str | None:
+    """키 앞부분으로 제공자를 알아낸다."""
+    if api_key.startswith("AIza"):
+        return "gemini"
+    if api_key.startswith("sk-or-"):
+        return "openrouter"
+    return None
 
 
 def _match_minutes() -> int:
@@ -168,9 +207,9 @@ class KeybaeBot(commands.Bot):
             await self.tree.sync()
             print("전역 명령어를 동기화했습니다. (Discord에 반영까지 시간이 걸릴 수 있습니다)")
         if AI_CONFIG is not None:
-            print(f"AI 심판: 켜짐 ({AI_CONFIG.provider} · {AI_CONFIG.model})")
+            print(f"AI 심판(환경 변수): 켜짐 ({AI_CONFIG.provider} · {AI_CONFIG.model})")
         else:
-            print("AI 심판: 꺼짐 (규칙 기반으로 판정)")
+            print("AI 심판(환경 변수): 꺼짐. 서버 관리자가 /설정에서 AI 키를 넣으면 켜집니다.")
 
 
 bot = KeybaeBot()
@@ -200,8 +239,9 @@ def _ai_text(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def _judge_mode_text() -> str:
-    return f"🤖 AI 심판 ({AI_CONFIG.model})" if AI_CONFIG else "⚙️ 규칙 기반 심판"
+def _judge_mode_text(guild_id: int) -> str:
+    config = _ai_config_for_guild(guild_id)
+    return f"🤖 AI 심판 ({config.model})" if config else "⚙️ 규칙 기반 심판"
 
 
 def _side_title(match: Match, side: int) -> str:
@@ -261,7 +301,9 @@ def _start_embed(match: Match) -> discord.Embed:
         inline=True,
     )
     embed.add_field(name="취소", value="참가자는 `/키배취소`", inline=True)
-    embed.set_footer(text=f"{_judge_mode_text()} · 욕설·인신공격·도배는 감점됩니다.")
+    embed.set_footer(
+        text=f"{_judge_mode_text(_guild_id_of(match.channel))} · 욕설·인신공격·도배는 감점됩니다."
+    )
     return embed
 
 
@@ -298,7 +340,9 @@ def _challenge_embed(challenge: Challenge) -> discord.Embed:
         value=f"<t:{int(challenge.expires_at)}:R> 안에 응답",
         inline=True,
     )
-    embed.set_footer(text=f"{_judge_mode_text()} · 상대만 수락/거절할 수 있습니다")
+    embed.set_footer(
+        text=f"{_judge_mode_text(_guild_id_of(challenge.channel))} · 상대만 수락/거절할 수 있습니다"
+    )
     return embed
 
 
@@ -386,7 +430,9 @@ def _kanta_start_embed(match: Match, minutes: int) -> discord.Embed:
         inline=True,
     )
     embed.add_field(name="중단", value="참가자는 `/키배취소`", inline=True)
-    embed.set_footer(text=f"{_judge_mode_text()} · 욕설·인신공격·도배는 감점됩니다.")
+    embed.set_footer(
+        text=f"{_judge_mode_text(_guild_id_of(match.channel))} · 욕설·인신공격·도배는 감점됩니다."
+    )
     return embed
 
 
@@ -505,6 +551,13 @@ def _verdict_embed(
 def _settings_embed(settings: GuildSettings) -> discord.Embed:
     record = f"<#{settings.record_channel_id}>" if settings.record_channel_id else "꺼짐"
     banned = ", ".join(settings.banned_words) if settings.banned_words else "없음"
+    ai = _ai_config_for(settings)
+    if ai is None:
+        ai_text = "꺼짐 (규칙 기반)"
+    elif settings.ai_api_key:
+        ai_text = f"서버 키 사용 ({ai.provider} · {ai.model})"
+    else:
+        ai_text = f"환경 변수 키 사용 ({ai.provider} · {ai.model})"
     embed = discord.Embed(title="⚙️ 서버 설정", color=discord.Color.blurple())
     embed.add_field(name="기록 채널", value=record, inline=True)
     embed.add_field(name="칸타 기본 시간", value=f"{settings.kanta_minutes}분", inline=True)
@@ -514,12 +567,16 @@ def _settings_embed(settings: GuildSettings) -> discord.Embed:
         inline=True,
     )
     embed.add_field(name="금지어", value=banned[:1000], inline=False)
-    embed.set_footer(text="바꾸려면 /설정에 값을 넣어 다시 불러 주세요. (관리자 전용)")
+    embed.add_field(name="AI 심판", value=ai_text, inline=False)
+    embed.set_footer(
+        text="바꾸려면 /설정에 값을 넣어 다시 불러 주세요. (관리자 전용 · AI 키 값은 표시하지 않습니다)"
+    )
     return embed
 
 
 def _status_embed(match: Match) -> discord.Embed:
-    rules = _rules_for_guild(_guild_id_of(match.channel))
+    guild_id = _guild_id_of(match.channel)
+    rules = _rules_for_guild(guild_id)
     now = time.time()
     if match.kind == "kanta":
         title = "📋 칸타 현황"
@@ -547,7 +604,7 @@ def _status_embed(match: Match) -> discord.Embed:
                 f"🧠 칸타(논리타) {st.kanta}타 · 💢 장애타 {st.jangae}타 · ➖ 중립 {st.neutral}타"
             )
         embed.add_field(name=_side_title(match, side), value="\n".join(lines), inline=False)
-    embed.set_footer(text=f"{_judge_mode_text()} · 최종 판정은 끝난 뒤에 나옵니다")
+    embed.set_footer(text=f"{_judge_mode_text(guild_id)} · 최종 판정은 끝난 뒤에 나옵니다")
     return embed
 
 
@@ -730,12 +787,13 @@ async def _judge_match(match: Match) -> tuple[Verdict, AIVerdict | None, bool]:
         profanity_penalty=settings.profanity_penalty,
     )
     verdict = judge(entries_a, entries_b, rules=rules)
-    if AI_CONFIG is None:
+    config = _ai_config_for(settings)
+    if config is None:
         return verdict, None, False
 
     try:
         ai = await ai_judge(
-            AI_CONFIG,
+            config,
             match.topic,
             _side_ai_name(match, 0),
             entries_a,
@@ -1303,6 +1361,8 @@ async def kb_ranking(interaction: discord.Interaction) -> None:
     칸타시간="칸타 기본 시간(분), 1~10",
     금지어="쉼표로 구분한 금지어 목록. '없음'이면 비웁니다",
     욕설감점="욕설·금지어 1회당 태도 감점 (0~5, 기본 3)",
+    AI키="AI 심판에 쓸 API 키. Gemini(AIza...) 또는 OpenRouter(sk-or-...) 키. '없음'이면 지웁니다",
+    AI모델="AI 모델 이름 (선택). '없음'이면 기본 모델로 되돌립니다",
 )
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
@@ -1313,6 +1373,8 @@ async def kb_settings(
     칸타시간: int | None = None,
     금지어: str | None = None,
     욕설감점: float | None = None,
+    AI키: str | None = None,
+    AI모델: str | None = None,
 ) -> None:
     permissions = getattr(interaction.user, "guild_permissions", None)
     if permissions is None or not permissions.manage_guild:
@@ -1364,12 +1426,50 @@ async def kb_settings(
             return
         settings.profanity_penalty = float(욕설감점)
         changed.append(f"욕설·금지어 감점 → 1회당 {욕설감점:g}점")
+    if AI키 is not None:
+        key_text = AI키.strip()
+        if key_text == "없음":
+            settings.ai_api_key = ""
+            settings.ai_provider = ""
+            changed.append("AI 키 → 지움")
+        elif not key_text:
+            await interaction.response.send_message(
+                "AI 키가 비어 있습니다. 지우려면 '없음'을 넣어 주세요.", ephemeral=True
+            )
+            return
+        elif _detect_provider(key_text) is None:
+            await interaction.response.send_message(
+                "AI 키 형식을 알 수 없습니다. Gemini 키는 AIza로, OpenRouter 키는 sk-or-로 시작합니다.",
+                ephemeral=True,
+            )
+            return
+        elif len(key_text) > 300:
+            await interaction.response.send_message("AI 키가 너무 깁니다.", ephemeral=True)
+            return
+        else:
+            settings.ai_api_key = key_text
+            settings.ai_provider = _detect_provider(key_text) or ""
+            changed.append(f"AI 키 → 설정됨 ({settings.ai_provider})")  # 키 값은 응답에 쓰지 않는다
+    if AI모델 is not None:
+        model_text = AI모델.strip()
+        if model_text == "없음":
+            settings.ai_model = ""
+            changed.append("AI 모델 → 기본값")
+        elif not model_text or len(model_text) > 100 or any(ch.isspace() for ch in model_text):
+            await interaction.response.send_message(
+                "AI 모델 이름은 공백 없이 100자 이하로 넣어 주세요. (또는 '없음')", ephemeral=True
+            )
+            return
+        else:
+            settings.ai_model = model_text
+            changed.append(f"AI 모델 → {model_text}")
 
     if changed:
         storage().save_settings(guild_id, settings)
         await interaction.response.send_message(
             content="⚙️ 설정을 바꿨습니다.\n- " + "\n- ".join(changed),
             embed=_settings_embed(settings),
+            ephemeral=AI키 is not None,  # 키를 넣은 응답은 본인에게만 보인다
         )
     else:
         await interaction.response.send_message(embed=_settings_embed(settings), ephemeral=True)
