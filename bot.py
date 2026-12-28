@@ -8,13 +8,16 @@
     /팀전 상대1 [상대2] [상대3] [팀원1] [팀원2] [주제] - 팀전 키배 바로 시작 (최대 3:3)
     /판결                      - 키배를 끝내고 판정
     /속도전 상대 [주제]         - 60초·1인 1발언 속도전 도전장
+    /연습 [주제] [시간]        - AI 상대와 칸타 연습 (AI 키 필요)
+    /챔피언                    - 현재 챔피언과 방어 횟수
+    /챔피언전 [주제]           - 현재 챔피언에게 도전장
     /키배취소                  - 키배·칸타·장애타·근성타·속도전·도전장 취소
     /기권                      - 진행 중인 경기에서 기권 (상대 승리)
     /현황                      - 진행 중인 키배·도전장 상태
     /전적 [유저]               - 전적·연승·업적
     /랭킹 [이번달]             - 서버 랭킹 TOP 10 (전체 또는 이번 달)
     /시즌초기화                - 이번 달 시즌 전적 지우기 (관리자)
-    /기보 [번호]               - 최근 판결 기록 또는 한 판 상세 보기
+    /기보 [번호] [파일]        - 최근 판결 기록 또는 한 판 상세 보기
     /주제                      - 랜덤 주제 하나
     /키배강제종료 [사유] [유저]  - 경기·도전장 강제 종료 (관리자)
     /도움말                    - 명령어와 사용법
@@ -23,6 +26,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import random
@@ -44,6 +48,7 @@ from ai_judge import (
     AIConfig,
     AISide,
     AIVerdict,
+    ai_battle_line,
     ai_judge,
     detect_provider as _detect_provider,
     resolve_config,
@@ -111,6 +116,12 @@ COUNTDOWN_SECONDS = 3
 KANTA_MAX_MINUTES = 10
 MATCH_MAX_MINUTES = 120
 HISTORY_LIMIT = 5
+CUSTOM_TOPIC_LIMIT = 50  # 서버 주제 최대 개수
+CUSTOM_TOPIC_CHAR_LIMIT = 100  # 서버 주제 한 개 최대 길이
+PRACTICE_BOT_NAME = "🤖 연습 상대"  # 연습 모드 AI 상대 표시 이름
+PRACTICE_FIRST_DELAY = 5.0  # 연습 상대 첫 발언까지 기다리는 시간(초)
+PRACTICE_INTERVAL = 15.0  # 연습 상대 발언 간격(초)
+PRACTICE_MAX_LINES = 20  # 연습 상대 최대 발언 수
 _KIND_LABELS = {
     "keybae": "키배",
     "kanta": "칸타",
@@ -119,6 +130,16 @@ _KIND_LABELS = {
     "speed": "속도전",
     "team": "팀전",
 }
+# /랭킹 종류 선택: 표시 이름 -> 종류 키
+RANKING_KINDS: tuple[tuple[str, str], ...] = (
+    ("전체", ""),
+    ("키배", "keybae"),
+    ("칸타", "kanta"),
+    ("장애타", "jangae"),
+    ("근성타", "geunseong"),
+    ("속도전", "speed"),
+    ("팀전", "team"),
+)
 # 타이머 모드 이름: 종류 -> 표시 문구
 _TIMED_TITLES = {
     "kanta": "🔢 칸타",
@@ -242,11 +263,14 @@ class Match:
     ends_at: float
     kind: str = "keybae"  # "keybae" | "kanta" | "jangae" | "geunseong"
     team_battle: bool = False
+    title_match: bool = False  # 챔피언전 (챌린저 A vs 챔피언 B)
+    practice: bool = False  # AI 연습 모드 (전적·챔피언에 반영하지 않음)
     record_from: float = 0.0  # 이 시각 이후 메시지만 기록한다 (0이면 started_at)
     duration_minutes: int = 0  # 타이머 모드 진행 시간 (리매치 때 다시 쓴다)
     entries: dict[int, list[Entry]] = field(default_factory=dict)
     finished: bool = False
     timer: asyncio.Task[None] | None = None
+    bot_task: asyncio.Task[None] | None = None  # 연습 모드 AI 상대 발언 작업
     panel: discord.Message | None = None  # 칸타 카운트다운·시작 안내 메시지
     fallback_warned: bool = False  # 채널 권한 부족 안내를 이미 찍었는지
     fallback: Callable[..., Awaitable[object]] | None = None  # 채널에 직접 못 보낼 때 대신 보낼 응답
@@ -284,6 +308,7 @@ class Challenge:
     created_at: float = 0.0
     message: discord.Message | None = None
     resolved: bool = False
+    title: bool = False  # 챔피언전 도전장
 
     @property
     def expires_at(self) -> float:
@@ -350,15 +375,18 @@ def _shorten(text: str, limit: int) -> str:
     return text[: limit - 1].rstrip() + "…"
 
 
-def _pick_topic() -> str:
-    """랜덤 주제를 하나 고른다."""
-    return random.choice(TOPICS)
+def _pick_topic(guild_id: int = 0) -> str:
+    """랜덤 주제를 하나 고른다. 서버 주제(/설정 주제)도 함께 넣는다."""
+    pool: list[str] = list(TOPICS)
+    if guild_id:
+        pool.extend(storage().get_settings(guild_id).custom_topics)
+    return random.choice(pool)
 
 
-def _resolve_topic(topic: str | None) -> str | None:
+def _resolve_topic(topic: str | None, guild_id: int = 0) -> str | None:
     """주제에 '랜덤'을 넣으면 무작위 주제로 바꾼다."""
     if topic is not None and topic.strip().lower() in RANDOM_TOPIC_ALIASES:
-        return _pick_topic()
+        return _pick_topic(guild_id)
     return topic
 
 
@@ -491,6 +519,9 @@ def _challenge_embed(challenge: Challenge) -> discord.Embed:
             "끝났으면 누구나 `/판결`을 입력합니다."
         )
         color = discord.Color.red()
+    if challenge.title:
+        title = "👑 챔피언전 도전장!"
+        rule += "\n**챔피언전:** 이기는 쪽이 새 챔피언이 됩니다. 무승부면 챔피언이 유지됩니다."
     embed = discord.Embed(
         title=title,
         description=(
@@ -524,8 +555,9 @@ def _challenge_status_embed(challenge: Challenge) -> discord.Embed:
         mode = f"속도전 · {SPEED_SECONDS}초 · 1인 1발언"
     else:
         mode = f"키배 · 최대 {_match_minutes_for(_guild_id_of(challenge.channel))}분"
+    heading = "👑 챔피언전 대기 중" if challenge.title else "📋 도전장 대기 중"
     return discord.Embed(
-        title="📋 도전장 대기 중",
+        title=heading,
         description=(
             f"{challenge.challenger.mention} **→** {challenge.opponent.mention}\n"
             f"**주제:** {topic}\n"
@@ -783,8 +815,15 @@ def _settings_embed(settings: GuildSettings) -> discord.Embed:
         value=f"<@&{settings.notify_role_id}>" if settings.notify_role_id else "꺼짐",
         inline=True,
     )
+    embed.add_field(
+        name="시즌 역할",
+        value=f"<@&{settings.season_role_id}>" if settings.season_role_id else "꺼짐",
+        inline=True,
+    )
 
     embed.add_field(name="금지어", value=banned[:1000], inline=False)
+    topics_text = "\n".join(settings.custom_topics) if settings.custom_topics else "없음"
+    embed.add_field(name="서버 주제", value=topics_text[:1000], inline=False)
     embed.add_field(name="AI 심판", value=ai_text, inline=False)
     embed.set_footer(
         text="바꾸려면 /설정에 값을 넣어 다시 불러 주세요. (관리자 전용 · AI 키 값은 표시하지 않습니다)"
@@ -931,7 +970,7 @@ class VerdictView(discord.ui.View):
             self.vote_buttons.append(button)
             self.add_item(button)
 
-        if not match.team_battle:
+        if not match.team_battle and not match.practice:
             rematch = discord.ui.Button(
                 label="리매치", emoji="🔁", style=discord.ButtonStyle.success
             )
@@ -1001,6 +1040,7 @@ class VerdictView(discord.ui.View):
             kind=match.kind,
             topic=match.topic,
             minutes=match.duration_minutes,
+            title=match.title_match,
         )
         if interaction.message is not None:
             try:
@@ -1106,6 +1146,8 @@ async def _judge_match(match: Match) -> tuple[Verdict, AIVerdict | None, bool]:
 def _retire(match: Match) -> None:
     """키배를 끝 상태로 만들고 채널에서 치운다."""
     match.finished = True
+    if match.bot_task is not None and not match.bot_task.done():
+        match.bot_task.cancel()
     matches.pop(match.channel.id, None)
     _save_match_state(match)
 
@@ -1131,6 +1173,8 @@ def _match_snapshot(match: Match) -> dict:
         "kind": match.kind,
         "topic": match.topic,
         "team_battle": match.team_battle,
+        "title_match": match.title_match,
+        "practice": match.practice,
         "started_at": match.started_at,
         "ends_at": match.ends_at,
         "record_from": match.record_from,
@@ -1170,6 +1214,8 @@ def _verdict_snapshot(poll: Poll, match: Match) -> dict:
             "topic": match.topic,
             "duration_minutes": match.duration_minutes,
             "team_battle": match.team_battle,
+            "title_match": match.title_match,
+            "practice": match.practice,
             "teams": [[_player_brief(p) for p in team] for team in match.teams],
         },
     }
@@ -1203,6 +1249,8 @@ def _match_from_snapshot(data: dict, channel: object) -> Match:
         ends_at=float(data.get("ends_at", 0.0)),
         kind=str(data.get("kind") or "keybae"),
         team_battle=bool(data.get("team_battle")),
+        title_match=bool(data.get("title_match")),
+        practice=bool(data.get("practice")),
         record_from=float(data.get("record_from") or 0.0),
         duration_minutes=int(data.get("duration_minutes") or 0),
         prediction_message_id=data.get("prediction_message_id"),
@@ -1223,10 +1271,10 @@ def _match_from_snapshot(data: dict, channel: object) -> Match:
 
 
 def _record_stats(match: Match, verdict: Verdict, ai: AIVerdict | None) -> None:
-    """판정 결과를 참가자별 전적에 쌓는다."""
+    """판정 결과를 참가자별 전적·종류별 랭킹·상대 전적에 쌓는다."""
     guild_id = _guild_id_of(match.channel)
-    if not guild_id:
-        return
+    if not guild_id or match.practice:
+        return  # 연습 모드는 전적에 남기지 않는다
     winner = ai.winner if ai is not None else verdict.winner
     results: list[PlayerResult] = []
     for side, (rule_side, ai_side) in enumerate(
@@ -1244,7 +1292,12 @@ def _record_stats(match: Match, verdict: Verdict, ai: AIVerdict | None) -> None:
                 PlayerResult(user_id=player.id, result=result, score=team_score)
             )
     try:
-        storage().record_results(guild_id, results)
+        kind = "team" if match.team_battle else match.kind
+        storage().record_results(guild_id, results, kind=kind)
+        if not match.team_battle:
+            storage().record_head_to_head(
+                guild_id, match.teams[0][0].id, match.teams[1][0].id, winner
+            )
     except Exception:
         traceback.print_exc()
 
@@ -1328,6 +1381,55 @@ def _apply_vote_bonus(
     return f"🗳️ 관전자 예측: 🅰️ {votes_a}표 · 🅱️ {votes_b}표 → {letter}에 +{add:g}점"
 
 
+def _streak_break_note(match: Match, winner: str) -> str:
+    """패배한 쪽에 2연승 이상이 있으면 연승이 끊겼다고 알리는 문구."""
+    if match.practice or winner not in ("a", "b"):
+        return ""
+    guild_id = _guild_id_of(match.channel)
+    loser_side = 1 if winner == "a" else 0
+    lines: list[str] = []
+    for player in match.teams[loser_side]:
+        if getattr(player, "bot", False):
+            continue
+        stats = storage().get_user_stats(guild_id, player.id)
+        if stats is not None and stats.current_streak >= 2:
+            lines.append(
+                f"🔥 **{_shorten(player.display_name, 30)}**님의 {stats.current_streak}연승이 끊겼습니다!"
+            )
+    return "\n".join(lines)
+
+
+def _update_champion(match: Match, winner: str) -> str:
+    """챔피언 상태를 갱신하고 판정에 붙일 문구를 돌려준다."""
+    if match.practice or match.team_battle:
+        return ""
+    guild_id = _guild_id_of(match.channel)
+    if not guild_id:
+        return ""
+    challenger = match.teams[0][0]
+    opponent = match.teams[1][0]
+    current = storage().get_champion(guild_id)
+    if match.title_match:
+        if winner == "a":
+            storage().set_champion(guild_id, challenger.id, time.time())
+            return f"👑 **{_shorten(challenger.display_name, 30)}**님이 새 챔피언이 되었습니다!"
+        if winner == "b":
+            if current is None:
+                storage().set_champion(guild_id, opponent.id, time.time())
+                return f"👑 **{_shorten(opponent.display_name, 30)}**님이 챔피언이 되었습니다!"
+            defenses = storage().add_champion_defense(guild_id)
+            return (
+                f"👑 챔피언 **{_shorten(opponent.display_name, 30)}**님이 방어에 성공했습니다! "
+                f"({defenses}차 방어)"
+            )
+        return "👑 챔피언이 무승부로 타이틀을 지켰습니다."
+    if current is None and winner in ("a", "b"):
+        first = challenger if winner == "a" else opponent
+        storage().set_champion(guild_id, first.id, time.time())
+        return f"👑 **{_shorten(first.display_name, 30)}**님이 초대 챔피언이 되었습니다!"
+    return ""
+
+
 def _match_sender(
     match: Match, fallback: Callable[..., Awaitable[object]] | None = None
 ) -> Callable[..., Awaitable[object]]:
@@ -1369,6 +1471,14 @@ async def _publish_verdict(
         vote_note = _apply_vote_bonus(match, verdict, ai, bonus)
         if vote_note:
             notes.append(vote_note)
+    winner = ai.winner if ai is not None else verdict.winner
+    if guild_id:
+        streak_note = _streak_break_note(match, winner)
+        if streak_note:
+            notes.append(streak_note)
+        champion_note = _update_champion(match, winner)
+        if champion_note:
+            notes.append(champion_note)
     extra_note = "\n".join(notes)
 
     embed = _verdict_embed(match, verdict, ai, ai_failed, extra_note=extra_note)
@@ -1379,7 +1489,7 @@ async def _publish_verdict(
     )
     view = VerdictView(poll, match)
     sent = await send(embed=embed, view=view)
-    final_winner = ai.winner if ai is not None else verdict.winner
+    final_winner = winner
     _record_stats(match, verdict, ai)
     _record_history(match, verdict, ai, extra_note)
     await _send_to_record_channel(match, embed)
@@ -1652,6 +1762,8 @@ class PredictionView(discord.ui.View):
 
 async def _maybe_start_prediction(match: Match) -> None:
     """설정의 관전자 예측 점수가 켜져 있으면 예측 투표를 띄운다."""
+    if match.practice:
+        return  # 연습 모드에는 예측 투표를 띄우지 않는다
     guild_id = _guild_id_of(match.channel)
     if not guild_id or storage().get_settings(guild_id).vote_bonus <= 0:
         return
@@ -1806,6 +1918,8 @@ async def _restore_state() -> None:
                 kind=str(info.get("kind") or "keybae"),
                 team_battle=bool(info.get("team_battle")),
                 duration_minutes=int(info.get("duration_minutes") or 0),
+                title_match=bool(info.get("title_match")),
+                practice=bool(info.get("practice")),
             )
             bot.add_view(VerdictView(poll, fake_match), message_id=message_id)
         except Exception:
@@ -1835,6 +1949,57 @@ async def _disqualify_match(match: Match, culprit: Player) -> None:
         traceback.print_exc()
 
 
+async def _run_practice_bot(match: Match) -> None:
+    """연습 모드에서 AI 상대가 일정 간격으로 발언하게 한다."""
+    guild_id = _guild_id_of(match.channel)
+    settings = storage().get_settings(guild_id)
+    config = _ai_config_for(settings)
+    if config is None:
+        return
+    opponent = match.teams[1][0]
+    next_at = match.started_at + PRACTICE_FIRST_DELAY
+    sent = 0
+    try:
+        while not match.finished and sent < PRACTICE_MAX_LINES:
+            if next_at > match.ends_at - 3.0:
+                break
+            delay = next_at - time.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if match.finished or time.time() >= match.ends_at - 2.0:
+                break
+            sent += 1
+            try:
+                line = await ai_battle_line(
+                    config,
+                    match.topic,
+                    _side_ai_name(match, 0),
+                    _side_ai_name(match, 1),
+                    match.side_entries(0),
+                    match.side_entries(1),
+                    tone=settings.ai_tone,
+                )
+            except Exception as exc:
+                print(f"[AI] 연습 상대 발언을 만들지 못했습니다: {exc}")
+                next_at = time.time() + PRACTICE_INTERVAL
+                continue
+            next_at = time.time() + PRACTICE_INTERVAL
+            content = discord.utils.escape_mentions(" ".join(line.split()))[:600]
+            if not content or match.finished or time.time() > match.ends_at:
+                continue
+            try:
+                await _send_message(match, content, fallback=match.fallback)
+            except Exception:
+                traceback.print_exc()
+                continue
+            match.entries[opponent.id].append(Entry(content=content, at=time.time()))
+            _save_match_state(match)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        traceback.print_exc()
+
+
 async def _run_kanta(
     match: Match,
     panel: discord.Message,
@@ -1856,6 +2021,8 @@ async def _run_kanta(
         match.ends_at = start_at + minutes * 60
         await panel.edit(embed=_kanta_start_embed(match, minutes))
         _save_match_state(match)
+        if match.practice:
+            match.bot_task = asyncio.create_task(_run_practice_bot(match))
         await _maybe_start_prediction(match)
 
         total_seconds = minutes * 60
@@ -1903,6 +2070,7 @@ async def _begin_from_challenge(challenge: Challenge, interaction: discord.Inter
             started_at=start_at,
             ends_at=start_at + minutes * 60,
             kind=challenge.kind,
+            title_match=challenge.title,
             record_from=start_at,
             duration_minutes=minutes,
             fallback=fallback,
@@ -1929,6 +2097,7 @@ async def _begin_from_challenge(challenge: Challenge, interaction: discord.Inter
         topic=challenge.topic,
         started_at=now,
         ends_at=now + _match_minutes_for(_guild_id_of(channel)) * 60,
+        title_match=challenge.title,
         fallback=fallback,
     )
     matches[channel.id] = match
@@ -1956,6 +2125,7 @@ async def _send_challenge(
     kind: str,
     topic: str | None,
     minutes: int = 0,
+    title: bool = False,
 ) -> None:
     """도전장을 채널에 보내고 버튼을 붙인다. 슬래시 명령·리매치가 같이 쓴다."""
     challenge = Challenge(
@@ -1966,6 +2136,7 @@ async def _send_challenge(
         topic=topic,
         minutes=minutes,
         created_at=time.time(),
+        title=title,
     )
     view = ChallengeView(challenge)
     challenges[channel.id] = challenge
@@ -2018,7 +2189,7 @@ async def kb_start(
         challenger=interaction.user,
         opponent=상대,
         kind="keybae",
-        topic=_resolve_topic(주제),
+        topic=_resolve_topic(주제, interaction.guild_id or 0),
     )
 
 
@@ -2051,7 +2222,7 @@ async def kanta_start(
         challenger=interaction.user,
         opponent=상대,
         kind="kanta",
-        topic=_resolve_topic(주제),
+        topic=_resolve_topic(주제, interaction.guild_id or 0),
         minutes=minutes,
     )
 
@@ -2085,7 +2256,7 @@ async def jangae_start(
         challenger=interaction.user,
         opponent=상대,
         kind="jangae",
-        topic=_resolve_topic(주제),
+        topic=_resolve_topic(주제, interaction.guild_id or 0),
         minutes=minutes,
     )
 
@@ -2119,7 +2290,7 @@ async def geunseong_start(
         challenger=interaction.user,
         opponent=상대,
         kind="geunseong",
-        topic=_resolve_topic(주제),
+        topic=_resolve_topic(주제, interaction.guild_id or 0),
         minutes=minutes,
     )
 
@@ -2129,7 +2300,7 @@ async def kb_topic(interaction: discord.Interaction) -> None:
     embed = discord.Embed(
         title="🎲 랜덤 주제",
         description=(
-            f"**{_pick_topic()}**\n\n"
+            f"**{_pick_topic(interaction.guild_id or 0)}**\n\n"
             "`/키배`, `/칸타` 등의 주제에 `랜덤`을 넣어도 무작위 주제가 나옵니다."
         ),
         color=discord.Color.blurple(),
@@ -2155,7 +2326,7 @@ async def speed_start(
         challenger=interaction.user,
         opponent=상대,
         kind="speed",
-        topic=_resolve_topic(주제),
+        topic=_resolve_topic(주제, interaction.guild_id or 0),
         minutes=1,
     )
 
@@ -2205,7 +2376,7 @@ async def team_start(
     match = Match(
         channel=channel,
         teams=(tuple(team_a), tuple(team_b)),
-        topic=_resolve_topic(주제),
+        topic=_resolve_topic(주제, interaction.guild_id or 0),
         started_at=now,
         ends_at=now + _match_minutes_for(interaction.guild_id or 0) * 60,
         team_battle=True,
@@ -2223,6 +2394,157 @@ async def team_start(
     await _warn_missing_permissions(interaction, channel)
     await _maybe_start_prediction(match)
     match.timer = asyncio.create_task(_auto_finish(match, _followup_sender(interaction)))
+
+
+@bot.tree.command(name="연습", description="AI 상대와 칸타를 연습합니다. (AI 심판 키 필요)")
+@app_commands.describe(
+    주제="연습 주제 (선택, '랜덤'이면 무작위)",
+    시간="진행 시간(분). 1~10분, 비우면 서버 설정(기본 3분)",
+)
+@app_commands.guild_only()
+async def practice_start(
+    interaction: discord.Interaction,
+    주제: str | None = None,
+    시간: int | None = None,
+) -> None:
+    channel, error = _match_channel(interaction)
+    if error:
+        await interaction.response.send_message(error, ephemeral=True)
+        return
+    if 시간 is not None and not 1 <= 시간 <= KANTA_MAX_MINUTES:
+        await interaction.response.send_message(
+            f"시간은 1분에서 {KANTA_MAX_MINUTES}분 사이로 정해 주세요.", ephemeral=True
+        )
+        return
+    guild_id = interaction.guild_id or 0
+    if _ai_config_for_guild(guild_id) is None:
+        await interaction.response.send_message(
+            "연습 모드는 AI 심판 키가 필요합니다. 관리자가 `/설정 ai키`로 키를 넣어 주세요.",
+            ephemeral=True,
+        )
+        return
+    bot_user = bot.user
+    if bot_user is None:
+        await interaction.response.send_message(
+            "봇이 아직 준비되지 않았습니다. 잠시 뒤 다시 시도해 주세요.", ephemeral=True
+        )
+        return
+    minutes = 시간 if 시간 is not None else storage().get_settings(guild_id).kanta_minutes
+    now = time.time()
+    start_at = now + COUNTDOWN_SECONDS
+    opponent = StoredPlayer(bot_user.id, PRACTICE_BOT_NAME, bot=True)
+    match = Match(
+        channel=channel,
+        teams=((interaction.user,), (opponent,)),
+        topic=_resolve_topic(주제, guild_id),
+        started_at=start_at,
+        ends_at=start_at + minutes * 60,
+        kind="kanta",
+        practice=True,
+        record_from=start_at,
+        duration_minutes=minutes,
+    )
+    matches[channel.id] = match
+    try:
+        panel = await _send_message(
+            match,
+            embed=_countdown_embed(match, COUNTDOWN_SECONDS),
+        )
+    except Exception:
+        _retire(match)
+        traceback.print_exc()
+        await interaction.response.send_message(
+            "연습 경기를 시작하지 못했습니다.", ephemeral=True
+        )
+        return
+    match.panel = panel  # type: ignore[assignment]
+    match.fallback = _followup_sender(interaction)
+    _save_match_state(match)
+    await interaction.response.send_message(
+        f"{opponent.mention}와(과) 칸타 연습을 시작합니다. 기록은 전적에 남지 않습니다.",
+        ephemeral=True,
+    )
+    match.timer = asyncio.create_task(_run_kanta(match, panel, minutes, match.fallback))  # type: ignore[arg-type]
+
+
+@bot.tree.command(name="챔피언", description="현재 서버 챔피언과 방어 횟수를 보여 줍니다.")
+@app_commands.guild_only()
+async def champion_info(interaction: discord.Interaction) -> None:
+    guild_id = interaction.guild_id or 0
+    champion = storage().get_champion(guild_id)
+    if champion is None:
+        await interaction.response.send_message(
+            "아직 챔피언이 없습니다. 키배를 한 판 끝내면 승자가 초대 챔피언이 됩니다.",
+            ephemeral=True,
+        )
+        return
+    guild = interaction.guild
+    member = guild.get_member(champion.user_id) if guild is not None else None
+    name = (
+        discord.utils.escape_markdown(member.display_name)
+        if member is not None
+        else f"<@{champion.user_id}>"
+    )
+    embed = discord.Embed(
+        title="👑 서버 챔피언",
+        description=(
+            f"**{name}**\n"
+            f"등극: <t:{int(champion.since)}:R> · 방어 **{champion.defenses}회**\n\n"
+            "`/챔피언전`으로 도전장을 보낼 수 있습니다."
+        ),
+        color=discord.Color.gold(),
+    )
+    embed.set_footer(text="챔피언전에서 지면 챔피언이 바뀝니다. 무승부면 챔피언이 유지됩니다.")
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(
+    name="챔피언전", description="현재 챔피언에게 도전장을 보냅니다. 이기면 새 챔피언이 됩니다."
+)
+@app_commands.describe(주제="키배 주제 (선택, '랜덤'이면 무작위)")
+@app_commands.guild_only()
+async def champion_challenge(interaction: discord.Interaction, 주제: str | None = None) -> None:
+    guild_id = interaction.guild_id or 0
+    channel, error = _match_channel(interaction)
+    if error:
+        await interaction.response.send_message(error, ephemeral=True)
+        return
+    champion = storage().get_champion(guild_id)
+    if champion is None:
+        await interaction.response.send_message(
+            "아직 챔피언이 없습니다. 키배를 한 판 끝내면 승자가 초대 챔피언이 됩니다.",
+            ephemeral=True,
+        )
+        return
+    if champion.user_id == interaction.user.id:
+        await interaction.response.send_message(
+            "챔피언은 자기 자신에게 도전할 수 없습니다.", ephemeral=True
+        )
+        return
+    guild = interaction.guild
+    member = guild.get_member(champion.user_id) if guild is not None else None
+    if member is None and guild is not None:
+        try:
+            member = await guild.fetch_member(champion.user_id)
+        except discord.HTTPException:
+            member = None
+    if member is None:
+        await interaction.response.send_message(
+            "챔피언을 이 서버에서 찾지 못해 도전장을 보낼 수 없습니다.", ephemeral=True
+        )
+        return
+    if member.bot:
+        await interaction.response.send_message("봇 챔피언에게는 도전할 수 없습니다.", ephemeral=True)
+        return
+    await _send_challenge(
+        interaction,
+        channel,
+        challenger=interaction.user,
+        opponent=member,
+        kind="keybae",
+        topic=_resolve_topic(주제, guild_id),
+        title=True,
+    )
 
 
 @bot.tree.command(name="판결", description="진행 중인 키배를 끝내고 승자를 가립니다.")
@@ -2357,6 +2679,12 @@ async def kb_record(interaction: discord.Interaction, 유저: discord.Member | N
         value=" · ".join(earned) if earned else "아직 업적이 없습니다.",
         inline=False,
     )
+    if target.id != interaction.user.id:
+        wins, losses, ties = storage().get_head_to_head(
+            interaction.guild_id or 0, interaction.user.id, target.id
+        )
+        h2h = f"**{wins}승 {losses}패 {ties}무**" if wins or losses or ties else "아직 맞붙은 기록이 없습니다."
+        embed.add_field(name="🤝 나와의 상대 전적", value=h2h, inline=False)
     embed.set_footer(text="팀전은 팀 점수를 각자에게 기록합니다. 기권·실격 패배도 전적에 들어갑니다.")
     await interaction.response.send_message(embed=embed)
 
@@ -2384,22 +2712,33 @@ def _achievements(stats: UserStats) -> list[str]:
 
 
 @bot.tree.command(name="랭킹", description="서버의 키배 랭킹 TOP 10을 보여 줍니다.")
-@app_commands.describe(이번달="이번 달(시즌) 기록만 볼지 선택")
+@app_commands.describe(
+    이번달="이번 달(시즌) 기록만 볼지 선택",
+    종류="랭킹을 볼 경기 종류 (기본: 전체)",
+)
+@app_commands.choices(
+    종류=[app_commands.Choice(name=label, value=label) for label, _ in RANKING_KINDS]
+)
 @app_commands.guild_only()
-async def kb_ranking(interaction: discord.Interaction, 이번달: bool = False) -> None:
+async def kb_ranking(
+    interaction: discord.Interaction, 이번달: bool = False, 종류: str = "전체"
+) -> None:
     guild = interaction.guild
     guild_id = interaction.guild_id or 0
     season = current_season()
-    if 이번달:
+    kind = dict(RANKING_KINDS).get(종류, "")
+    kind_label = 종류 if kind else "전체"
+    if kind:
+        rows = storage().top_kind_stats(guild_id, kind, season if 이번달 else "", 10)
+    elif 이번달:
         rows = storage().top_season_stats(guild_id, season, 10)
     else:
         rows = storage().top_stats(guild_id, 10)
     if not rows:
-        message = (
-            f"이번 달({season}) 랭킹 기록이 아직 없습니다."
-            if 이번달
-            else "아직 랭킹 기록이 없습니다. 키배를 한 판 끝내면 쌓입니다."
-        )
+        if 이번달:
+            message = f"이번 달({season}) {kind_label} 랭킹 기록이 아직 없습니다."
+        else:
+            message = f"아직 {kind_label} 랭킹 기록이 없습니다. 경기를 한 판 끝내면 쌓입니다."
         await interaction.response.send_message(message, ephemeral=True)
         return
 
@@ -2416,18 +2755,25 @@ async def kb_ranking(interaction: discord.Interaction, 이번달: bool = False) 
         )
     if 이번달:
         embed = discord.Embed(
-            title=f"🏆 이번 달 랭킹 TOP 10 ({season})",
+            title=f"🏆 이번 달 {kind_label} 랭킹 TOP 10 ({season})",
             description="\n".join(lines),
             color=discord.Color.gold(),
         )
         embed.set_footer(text="이번 달 기록만 셉니다. 시즌은 매달 1일에 새로 시작합니다.")
     else:
-        embed = discord.Embed(title="🏆 키배 랭킹 TOP 10", description="\n".join(lines), color=discord.Color.gold())
+        embed = discord.Embed(
+            title=f"🏆 {kind_label} 랭킹 TOP 10", description="\n".join(lines), color=discord.Color.gold()
+        )
         embed.set_footer(text="전체 누적 기록 · 승리 수 → 패배 적은 순 → 누적 점수 순")
+    if kind:
+        embed.description += f"\n\nℹ️ {kind_label} 경기만 셉니다."
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(name="시즌초기화", description="이번 달 시즌 랭킹 기록을 지웁니다. (관리자 전용)")
+@bot.tree.command(
+    name="시즌초기화",
+    description="이번 달 시즌 랭킹 기록을 지우고 1위에게 시즌 역할을 줍니다. (관리자 전용)",
+)
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
 async def kb_reset_season(interaction: discord.Interaction) -> None:
@@ -2436,10 +2782,46 @@ async def kb_reset_season(interaction: discord.Interaction) -> None:
         await interaction.response.send_message("서버 관리자만 쓸 수 있습니다.", ephemeral=True)
         return
     season = current_season()
-    removed = storage().reset_season(interaction.guild_id or 0, season)
-    await interaction.response.send_message(
+    guild_id = interaction.guild_id or 0
+    settings = storage().get_settings(guild_id)
+    top = storage().top_season_stats(guild_id, season, 1)
+    removed = storage().reset_season(guild_id, season)
+    lines = [
         f"🧹 이번 달({season}) 시즌 기록 {removed}개를 지웠습니다. 전체 누적 전적과 기보는 그대로입니다."
-    )
+    ]
+    if top:
+        winner_id = top[0][0]
+        guild = interaction.guild
+        member = guild.get_member(winner_id) if guild is not None else None
+        winner_name = (
+            discord.utils.escape_markdown(member.display_name)
+            if member is not None
+            else f"<@{winner_id}>"
+        )
+        if settings.season_role_id and guild is not None:
+            role = guild.get_role(settings.season_role_id)
+            if member is None or role is None:
+                lines.append(
+                    f"🏆 지난 시즌 1위는 **{winner_name}**님이지만, 멤버나 역할을 찾지 못해 역할을 주지 못했습다."
+                )
+            else:
+                try:
+                    await member.add_roles(role, reason="시즌 랭킹 1위")
+                    lines.append(
+                        f"🏆 지난 시즌 1위 **{winner_name}**님에게 {role.mention} 역할을 주었습니다."
+                    )
+                except discord.HTTPException:
+                    traceback.print_exc()
+                    lines.append(
+                        f"🏆 지난 시즌 1위는 **{winner_name}**님이지만 역할을 주지 못했습다. "
+                        "봇 역할 순서와 권한을 확인해 주세요."
+                    )
+        else:
+            lines.append(
+                f"🏆 지난 시즌 1위는 **{winner_name}**님입니다. "
+                "`/설정 시즌역할`을 정하면 초기화 때 역할을 줍니다."
+            )
+    await interaction.response.send_message("\n".join(lines))
 
 
 def _history_detail_embed(record: MatchRecord) -> discord.Embed:
@@ -2530,11 +2912,93 @@ def _history_detail_embed(record: MatchRecord) -> discord.Embed:
     return embed
 
 
+def _history_text(record: MatchRecord) -> str:
+    """기보 한 판을 텍스트 파일 내용으로 만든다."""
+    kind = _KIND_LABELS.get(record.kind, record.kind)
+    mode = "AI 심판" if record.mode == "ai" else "규칙 기반"
+    if record.winner == "tie":
+        head = "무승부"
+    elif record.winner == "a":
+        head = f"{record.team_a} 승"
+    else:
+        head = f"{record.team_b} 승"
+    stamp = datetime.fromtimestamp(record.recorded_at, KST).strftime("%Y-%m-%d %H:%M")
+    lines = [
+        f"기보 #{record.record_id} · {kind}",
+        f"시각: {stamp} (KST)",
+        f"심판: {mode}",
+        f"주제: {record.topic or '자유 주제'}",
+        f"승자: {head}",
+        f"점수: A {record.team_a} {record.score_a:.1f} : B {record.team_b} {record.score_b:.1f} (차이 {record.margin:.1f})",
+    ]
+    detail: dict = {}
+    if record.detail:
+        try:
+            loaded = json.loads(record.detail)
+            if isinstance(loaded, dict):
+                detail = loaded
+        except json.JSONDecodeError:
+            detail = {}
+    if not detail:
+        return "\n".join(lines) + "\n"
+    summary = str(detail.get("summary") or "")
+    if summary:
+        lines.append(f"총평: {summary}")
+    highlight = str(detail.get("highlight") or "")
+    if highlight:
+        lines.append(f"한 방: {highlight}")
+    note = str(detail.get("note") or "")
+    if note:
+        lines.append(f"안내: {note}")
+    for side_key, letter in (("a", "A"), ("b", "B")):
+        side = detail.get(side_key)
+        if not isinstance(side, dict):
+            continue
+        name = record.team_a if side_key == "a" else record.team_b
+        lines.append("")
+        lines.append(f"[{letter} · {name}]")
+        if side.get("disqualified"):
+            lines.append("실격: 과거 언급 금지 위반")
+        categories = side.get("categories") or {}
+        if isinstance(categories, dict):
+            for label, value in categories.items():
+                try:
+                    number = float(value)
+                except (TypeError, ValueError):
+                    number = 0.0
+                lines.append(f"- {label}: {number:.1f}")
+        try:
+            total = float(side.get("total", 0.0))
+        except (TypeError, ValueError):
+            total = 0.0
+        lines.append(
+            f"총점: {total:.1f}점 · 발언 {int(side.get('messages', 0) or 0)}개 · "
+            f"{int(side.get('chars', 0) or 0)}자"
+        )
+        best = str(side.get("best") or "")
+        if best:
+            lines.append(f"베스트 발언: {best}")
+        notes = side.get("notes") or []
+        if isinstance(notes, list) and notes:
+            lines.append("메모: " + ", ".join(str(item) for item in notes))
+    return "\n".join(lines) + "\n"
+
+
 @bot.tree.command(name="기보", description="서버의 최근 판결 기록을 보여 줍니다.")
-@app_commands.describe(번호="한 판의 상세 내용을 볼 기록 번호 (선택)")
+@app_commands.describe(
+    번호="한 판의 상세 내용을 볼 기록 번호 (선택)",
+    파일="True면 이 판을 텍스트 파일로 내려받습니다 (번호 필요)",
+)
 @app_commands.guild_only()
-async def kb_history(interaction: discord.Interaction, 번호: int | None = None) -> None:
+async def kb_history(
+    interaction: discord.Interaction, 번호: int | None = None, 파일: bool = False
+) -> None:
     guild_id = interaction.guild_id or 0
+    if 파일 and 번호 is None:
+        await interaction.response.send_message(
+            "파일로 내보내려면 번호를 함께 넣어 주세요. (예: `/기보 번호:3 파일:True`)", ephemeral=True
+        )
+        return
     if 번호 is not None:
         record = storage().history_by_id(guild_id, 번호)
         if record is None:
@@ -2542,7 +3006,15 @@ async def kb_history(interaction: discord.Interaction, 번호: int | None = None
                 "해당 번호의 기보가 없습니다. `/기보`로 번호를 확인해 주세요.", ephemeral=True
             )
             return
-        await interaction.response.send_message(embed=_history_detail_embed(record))
+        embed = _history_detail_embed(record)
+        if 파일:
+            payload = io.BytesIO(_history_text(record).encode("utf-8"))
+            await interaction.response.send_message(
+                embed=embed,
+                file=discord.File(payload, filename=f"history_{record.record_id}.txt"),
+            )
+        else:
+            await interaction.response.send_message(embed=embed)
         return
     rows = storage().recent_history(guild_id, HISTORY_LIMIT)
     if not rows:
@@ -2679,6 +3151,12 @@ HELP_SECTIONS: tuple[tuple[str, str], ...] = (
         "`/팀전 상대1 [상대2] [상대3] [팀원1] [팀원2] [주제]` — 팀을 나눠 바로 시작합니다. (최대 3:3)",
     ),
     (
+        "🤖 연습 · 챔피언",
+        "`/연습 [주제] [시간]` — AI 상대와 칸타를 연습합니다. AI 심판 키가 있어야 하고, 연습 결과는 전적에 남지 않습니다.\n"
+        "`/챔피언` — 현재 서버 챔피언과 방어 횟수\n"
+        "`/챔피언전 [주제]` — 챔피언에게 도전장을 보냅니다. 이기면 새 챔피언, 패배하면 방어 횟수가 늘어납니다. 무승부면 챔피언이 유지됩니다.",
+    ),
+    (
         "🏳️ 판결 · 기권 · 취소 · 현황",
         "`/판결` — 키배를 끝내고 판정합니다.\n"
         "`/기권` — 참가자가 기권하면 상대 승리로 바로 판정합니다.\n"
@@ -2691,14 +3169,14 @@ HELP_SECTIONS: tuple[tuple[str, str], ...] = (
     ),
     (
         "📊 기록",
-        "`/전적 [유저]` — 승패·승률·연승·업적\n"
-        "`/랭킹 [이번달]` — 서버 랭킹 TOP 10 (전체 또는 이번 달)\n"
-        "`/기보 [번호]` — 최근 판결 기록 5판, 번호를 넣으면 한 판 상세\n"
+        "`/전적 [유저]` — 승패·승률·연승·업적, 다른 유저와의 상대 전적\n"
+        "`/랭킹 [이번달] [종류]` — 서버 랭킹 TOP 10 (전체 또는 이번 달, 경기 종류별)\n"
+        "`/기보 [번호] [파일]` — 최근 판결 기록 5판, 번호를 넣으면 한 판 상세, 파일을 켜면 텍스트로 내려받기\n"
         "`/진단` — 봇이 이 채널을 읽고 보낼 수 있는지 확인",
     ),
     (
         "⚙️ 설정 (관리자)",
-        "`/설정` — 기록 채널, 칸타·장애타·근성타 시간, 키배 제한 시간, 금지어, 욕설 감점, 관전자 예측 점수, 알림 역할, "
+        "`/설정` — 기록 채널, 칸타·장애타·근성타 시간, 키배 제한 시간, 금지어, 서버 주제, 욕설 감점, 관전자 예측 점수, 알림 역할, 시즌 역할, "
         "AI 키·모델·말투를 바꿉니다.\n"
         "`/키배강제종료 [사유] [유저]` — 경기·도전장을 강제로 끝내거나 참가자를 뺍니다.\n"
         "`/시즌초기화` — 이번 달 시즌 랭킹 기록을 지웁니다.\n"
@@ -2775,11 +3253,14 @@ async def kb_diag(interaction: discord.Interaction) -> None:
     근성타시간="근성타 기본 시간(분), 1~10",
     매치시간="키배 제한 시간(분), 1~120. 0이면 기본값",
     금지어="쉼표로 구분한 금지어 목록. '없음'이면 비웁니다",
+    주제="쉼표로 구분한 서버 전용 주제 목록. '없음'이면 비웁니다",
     욕설감점="기본 키배 욕설·금지어 1회당 태도 감점 (0~5, 기본 3). 칸타 등 전용 모드에는 적용 안 함",
     투표점수="관전자 예측 표 차이 1표당 반영 점수(0~10, 0이면 끔)",
     AI말투="AI 심판 말투 (진지, 해설가, 냉정. '없음'이면 기본)",
     알림역할="경기가 시작될 때 멘션할 역할",
     알림끄기="알림 역할 멘션을 끕니다",
+    시즌역할="시즌 1위에게 줄 역할 (/시즌초기화 때 지급)",
+    시즌역할끄기="시즌 역할 지급을 끕니다",
     AI키="AI 심판에 쓸 API 키. Gemini(AIza...), OpenRouter(sk-or-...), NVIDIA(nvapi-...) 키. '없음'이면 지웁니다",
     AI모델="AI 모델 이름 (선택). '없음'이면 기본 모델로 되돌립니다",
 )
@@ -2795,11 +3276,14 @@ async def kb_settings(
     근성타시간: int | None = None,
     매치시간: int | None = None,
     금지어: str | None = None,
+    주제: str | None = None,
     욕설감점: float | None = None,
     투표점수: int | None = None,
     AI말투: str | None = None,
     알림역할: discord.Role | None = None,
     알림끄기: bool = False,
+    시즌역할: discord.Role | None = None,
+    시즌역할끄기: bool = False,
     AI키: str | None = None,
     AI모델: str | None = None,
 ) -> None:
@@ -2876,6 +3360,32 @@ async def kb_settings(
                 return
             settings.banned_words = tuple(words)
             changed.append(f"금지어 → {', '.join(words)}")
+    if 주제 is not None:
+        text = 주제.strip()
+        if text in ("", "없음"):
+            settings.custom_topics = ()
+            changed.append("서버 주제 비움")
+        else:
+            topics: list[str] = []
+            for raw in re.split(r"[,，\n]", text):
+                item = raw.strip()
+                if item and item not in topics:
+                    topics.append(item)
+            if not topics:
+                await interaction.response.send_message(
+                    "주제를 하나 이상 넣어 주세요. (또는 '없음')", ephemeral=True
+                )
+                return
+            if len(topics) > CUSTOM_TOPIC_LIMIT or any(
+                len(item) > CUSTOM_TOPIC_CHAR_LIMIT for item in topics
+            ):
+                await interaction.response.send_message(
+                    f"서버 주제는 최대 {CUSTOM_TOPIC_LIMIT}개, 주제당 {CUSTOM_TOPIC_CHAR_LIMIT}자까지 넣을 수 있습니다.",
+                    ephemeral=True,
+                )
+                return
+            settings.custom_topics = tuple(topics)
+            changed.append(f"서버 주제 → {len(topics)}개")
     if 욕설감점 is not None:
         if not 0 <= 욕설감점 <= 5:
             await interaction.response.send_message("욕설 감점은 0에서 5 사이로 정해 주세요.", ephemeral=True)
@@ -2913,6 +3423,12 @@ async def kb_settings(
     if 알림끄기:
         settings.notify_role_id = None
         changed.append("알림 역할 끄기")
+    if 시즌역할 is not None:
+        settings.season_role_id = 시즌역할.id
+        changed.append(f"시즌 역할 → {시즌역할.mention}")
+    if 시즌역할끄기:
+        settings.season_role_id = None
+        changed.append("시즌 역할 끄기")
     if AI키 is not None:
         key_text = AI키.strip()
         if key_text == "없음":

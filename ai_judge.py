@@ -175,6 +175,18 @@ SYSTEM_PROMPT_GEUNSEONG = """너는 한국 인터넷 커뮤니티의 '근성타'
 {"a":{"endurance":0,"volume":0,"steadiness":0,"effort":0,"best_line":""},"b":{"endurance":0,"volume":0,"steadiness":0,"effort":0,"best_line":""},"summary":"","highlight":""}"""
 
 
+SYSTEM_PROMPT_BATTLE = """너는 한국 인터넷 커뮤니티의 '칸타(카운트다운 욕배틀)'에서 사람과 겨루는 연습 상대다.
+정해진 시간 동안 욕설과 논리를 섞어 상대를 공격한다.
+
+[규칙]
+- 상대가 방금 한 말을 읽고, 짧은 한국어 한 문장(10~80자)으로 받아치거나 허점을 찌른다.
+- 욕설은 써도 되지만 실존 인물·집단 비하, 혐오 표현, 성적 표현은 쓰지 않는다.
+- 과거 언급(아까, 지난번, 예전, 과거 판 등)은 금지다. 절대 쓰지 않는다.
+- 이미 한 말을 반복하지 않는다.
+- 설명, 따옴표, 이모지 없이 문장만 출력한다.
+"""
+
+
 # AI 심판 말투 지침 (/설정 ai말투)
 TONE_INSTRUCTIONS = {
     "진지": "차분하고 진지한 심판 말투로, 담백하게 정리한다.",
@@ -549,3 +561,40 @@ async def ai_judge(
     return _parse_verdict(
         content, config, entries_a, entries_b, kanta=kanta, jangae=jangae, geunseong=geunseong
     )
+
+
+async def ai_battle_line(
+    config: AIConfig,
+    topic: str | None,
+    human_name: str,
+    bot_name: str,
+    human_entries: list[Entry],
+    bot_entries: list[Entry],
+    tone: str = "",
+) -> str:
+    """연습 모드에서 AI 상대가 할 다음 발언 한 줄을 만든다. 실패하면 AIJudgeError를 올린다."""
+    topic_text = _normalize(topic)[:200] if topic else "자유 주제"
+    system_prompt = SYSTEM_PROMPT_BATTLE
+    tone_text = TONE_INSTRUCTIONS.get(tone, "")
+    if tone_text:
+        system_prompt += f"\n\n[말투 지침]\n{tone_text} 이 지침은 말투에만 적용한다."
+    prompt = (
+        f"[주제] {topic_text}\n"
+        f"[너] {bot_name[:50]} · [상대] {human_name[:50]}\n\n"
+        f"[상대의 발언]\n{_transcript(human_entries)}\n\n"
+        f"[네가 이미 한 발언]\n{_transcript(bot_entries)}"
+    )
+    payload = {
+        "model": config.model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.9,
+        "max_tokens": 200,
+    }
+    content = await _chat(config, payload)
+    line = _normalize(content).strip("\"'“”‘’「」『』 ")
+    if len(line) > 300:
+        line = line[:299].rstrip() + "…"
+    return line

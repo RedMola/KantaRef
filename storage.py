@@ -32,6 +32,17 @@ class GuildSettings:
     vote_bonus: int = 0  # 관전자 예측 표 차이 1표당 반영 점수 (0이면 반영 안 함)
     ai_tone: str = ""  # AI 심판 말투 ("진지" | "해설가" | "냉정", 비우면 기본)
     notify_role_id: int | None = None  # 경기 시작 때 알릴 역할
+    custom_topics: tuple[str, ...] = ()  # 서버 전용 주제 (/설정 주제)
+    season_role_id: int | None = None  # 시즌 1위에게 주는 역할 (/설정 시즌역할)
+
+
+@dataclass
+class Champion:
+    """서버 챔피언 (챔피언전 방어 기록)."""
+
+    user_id: int
+    since: float = 0.0
+    defenses: int = 0
 
 
 @dataclass
@@ -106,7 +117,9 @@ class Storage:
                 match_minutes INTEGER NOT NULL DEFAULT 0,
                 vote_bonus INTEGER NOT NULL DEFAULT 0,
                 ai_tone TEXT NOT NULL DEFAULT '',
-                notify_role_id INTEGER
+                notify_role_id INTEGER,
+                custom_topics TEXT NOT NULL DEFAULT '',
+                season_role_id INTEGER
             );
             CREATE TABLE IF NOT EXISTS history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -156,11 +169,38 @@ class Storage:
                 data TEXT NOT NULL DEFAULT '',
                 created_at REAL NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS head_to_head (
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                opponent_id INTEGER NOT NULL,
+                wins INTEGER NOT NULL DEFAULT 0,
+                losses INTEGER NOT NULL DEFAULT 0,
+                ties INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (guild_id, user_id, opponent_id)
+            );
+            CREATE TABLE IF NOT EXISTS kind_stats (
+                guild_id INTEGER NOT NULL,
+                season TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                wins INTEGER NOT NULL DEFAULT 0,
+                losses INTEGER NOT NULL DEFAULT 0,
+                ties INTEGER NOT NULL DEFAULT 0,
+                rounds INTEGER NOT NULL DEFAULT 0,
+                total_score REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (guild_id, season, kind, user_id)
+            );
+            CREATE TABLE IF NOT EXISTS champions (
+                guild_id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                since REAL NOT NULL DEFAULT 0,
+                defenses INTEGER NOT NULL DEFAULT 0
+            );
             """
         )
         # 예전 DB에는 새 칸이 없으므로 없으면 붙인다.
         columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(settings)")}
-        for column in ("ai_api_key", "ai_provider", "ai_model"):
+        for column in ("ai_api_key", "ai_provider", "ai_model", "custom_topics"):
             if column not in columns:
                 self.conn.execute(
                     f"ALTER TABLE settings ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
@@ -187,6 +227,8 @@ class Storage:
             )
         if "notify_role_id" not in columns:
             self.conn.execute("ALTER TABLE settings ADD COLUMN notify_role_id INTEGER")
+        if "season_role_id" not in columns:
+            self.conn.execute("ALTER TABLE settings ADD COLUMN season_role_id INTEGER")
 
         history_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(history)")}
         if "detail" not in history_columns:
@@ -221,6 +263,7 @@ class Storage:
         if row is None:
             return GuildSettings()
         banned = tuple(word for word in str(row["banned_words"]).split(",") if word)
+        topics = tuple(word for word in str(row["custom_topics"]).split("\n") if word)
         return GuildSettings(
             record_channel_id=row["record_channel_id"],
             kanta_minutes=int(row["kanta_minutes"]),
@@ -235,6 +278,8 @@ class Storage:
             vote_bonus=int(row["vote_bonus"]),
             ai_tone=str(row["ai_tone"]),
             notify_role_id=row["notify_role_id"],
+            custom_topics=topics,
+            season_role_id=row["season_role_id"],
         )
 
     def save_settings(self, guild_id: int, settings: GuildSettings) -> None:
@@ -243,8 +288,8 @@ class Storage:
             INSERT INTO settings
                 (guild_id, record_channel_id, kanta_minutes, jangae_minutes, geunseong_minutes,
                  profanity_penalty, banned_words, ai_api_key, ai_provider, ai_model, match_minutes,
-                 vote_bonus, ai_tone, notify_role_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 vote_bonus, ai_tone, notify_role_id, custom_topics, season_role_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET
                 record_channel_id = excluded.record_channel_id,
                 kanta_minutes = excluded.kanta_minutes,
@@ -258,7 +303,9 @@ class Storage:
                 match_minutes = excluded.match_minutes,
                 vote_bonus = excluded.vote_bonus,
                 ai_tone = excluded.ai_tone,
-                notify_role_id = excluded.notify_role_id
+                notify_role_id = excluded.notify_role_id,
+                custom_topics = excluded.custom_topics,
+                season_role_id = excluded.season_role_id
             """,
             (
                 guild_id,
@@ -275,13 +322,19 @@ class Storage:
                 settings.vote_bonus,
                 settings.ai_tone,
                 settings.notify_role_id,
+                "\n".join(settings.custom_topics),
+                settings.season_role_id,
             ),
         )
         self.conn.commit()
 
     # ---------------------------------------------------------------- 전적
     def record_results(
-        self, guild_id: int, results: list[PlayerResult], ts: float | None = None
+        self,
+        guild_id: int,
+        results: list[PlayerResult],
+        ts: float | None = None,
+        kind: str = "keybae",
     ) -> None:
         season = current_season(ts)
         for item in results:
@@ -346,18 +399,44 @@ class Storage:
                     round(item.score, 1),
                 ),
             )
+            # 종류별 누적(season='')과 종류별 이번 달 기록(season=이번 달)을 함께 쌓는다.
+            for season_key in ("", season):
+                self.conn.execute(
+                    """
+                    INSERT INTO kind_stats
+                        (guild_id, season, kind, user_id, wins, losses, ties, rounds, total_score)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    ON CONFLICT(guild_id, season, kind, user_id) DO UPDATE SET
+                        wins = kind_stats.wins + excluded.wins,
+                        losses = kind_stats.losses + excluded.losses,
+                        ties = kind_stats.ties + excluded.ties,
+                        rounds = kind_stats.rounds + 1,
+                        total_score = kind_stats.total_score + excluded.total_score
+                    """,
+                    (
+                        guild_id,
+                        season_key,
+                        kind,
+                        item.user_id,
+                        won,
+                        lost,
+                        tie,
+                        round(item.score, 1),
+                    ),
+                )
         self.conn.commit()
 
     @staticmethod
     def _row_to_stats(row: sqlite3.Row) -> UserStats:
+        keys = set(row.keys())
         return UserStats(
             wins=row["wins"],
             losses=row["losses"],
             ties=row["ties"],
             rounds=row["rounds"],
             total_score=float(row["total_score"]),
-            current_streak=row["current_streak"],
-            best_streak=row["best_streak"],
+            current_streak=row["current_streak"] if "current_streak" in keys else 0,
+            best_streak=row["best_streak"] if "best_streak" in keys else 0,
         )
 
     def get_user_stats(self, guild_id: int, user_id: int) -> UserStats | None:
@@ -366,6 +445,99 @@ class Storage:
             (guild_id, user_id),
         ).fetchone()
         return self._row_to_stats(row) if row is not None else None
+
+    def top_kind_stats(
+        self, guild_id: int, kind: str, season: str = "", limit: int = 10
+    ) -> list[tuple[int, UserStats]]:
+        """경기 종류별 랭킹. season이 비면 전체 누적, 넣으면 그 시즌만 센다."""
+        rows = self.conn.execute(
+            """
+            SELECT * FROM kind_stats WHERE guild_id = ? AND kind = ? AND season = ?
+            ORDER BY wins DESC, losses ASC, total_score DESC, rounds DESC
+            LIMIT ?
+            """,
+            (guild_id, kind, season, limit),
+        ).fetchall()
+        return [(row["user_id"], self._row_to_stats(row)) for row in rows]
+
+    # ---------------------------------------------------------------- 상대 전적
+    def _bump_h2h(self, guild_id: int, user_id: int, opponent_id: int, column: str) -> None:
+        if column not in ("wins", "losses", "ties"):
+            return
+        self.conn.execute(
+            f"""
+            INSERT INTO head_to_head (guild_id, user_id, opponent_id, {column})
+            VALUES (?, ?, ?, 1)
+            ON CONFLICT(guild_id, user_id, opponent_id) DO UPDATE SET
+                {column} = head_to_head.{column} + 1
+            """,
+            (guild_id, user_id, opponent_id),
+        )
+
+    def record_head_to_head(self, guild_id: int, user_a: int, user_b: int, winner: str) -> None:
+        """1:1 경기 결과를 양쪽 상대 전적에 쌓는다. winner는 \"a\" | \"b\" | \"tie\"."""
+        if winner == "tie":
+            self._bump_h2h(guild_id, user_a, user_b, "ties")
+            self._bump_h2h(guild_id, user_b, user_a, "ties")
+        else:
+            first, second = (user_a, user_b) if winner == "a" else (user_b, user_a)
+            self._bump_h2h(guild_id, first, second, "wins")
+            self._bump_h2h(guild_id, second, first, "losses")
+        self.conn.commit()
+
+    def get_head_to_head(
+        self, guild_id: int, user_id: int, opponent_id: int
+    ) -> tuple[int, int, int]:
+        """user_id 기준으로 opponent_id와의 (승, 패, 무)."""
+        row = self.conn.execute(
+            """
+            SELECT wins, losses, ties FROM head_to_head
+            WHERE guild_id = ? AND user_id = ? AND opponent_id = ?
+            """,
+            (guild_id, user_id, opponent_id),
+        ).fetchone()
+        if row is None:
+            return 0, 0, 0
+        return int(row["wins"]), int(row["losses"]), int(row["ties"])
+
+    # ---------------------------------------------------------------- 챔피언
+    def get_champion(self, guild_id: int) -> Champion | None:
+        row = self.conn.execute(
+            "SELECT * FROM champions WHERE guild_id = ?", (guild_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return Champion(
+            user_id=int(row["user_id"]),
+            since=float(row["since"]),
+            defenses=int(row["defenses"]),
+        )
+
+    def set_champion(
+        self, guild_id: int, user_id: int, since: float | None = None, defenses: int = 0
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO champions (guild_id, user_id, since, defenses) VALUES (?, ?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                user_id = excluded.user_id,
+                since = excluded.since,
+                defenses = excluded.defenses
+            """,
+            (guild_id, user_id, time.time() if since is None else since, defenses),
+        )
+        self.conn.commit()
+
+    def add_champion_defense(self, guild_id: int) -> int:
+        """챔피언 방어 횟수를 1 늘리고 새 횟수를 돌려준다. 챔피언이 없으면 0."""
+        self.conn.execute(
+            "UPDATE champions SET defenses = defenses + 1 WHERE guild_id = ?", (guild_id,)
+        )
+        self.conn.commit()
+        row = self.conn.execute(
+            "SELECT defenses FROM champions WHERE guild_id = ?", (guild_id,)
+        ).fetchone()
+        return int(row["defenses"]) if row is not None else 0
 
     # ---------------------------------------------------------------- 기보
     def record_history(self, guild_id: int, record: MatchRecord) -> int:
@@ -467,8 +639,12 @@ class Storage:
             "DELETE FROM season_stats WHERE guild_id = ? AND season = ?",
             (guild_id, season),
         )
+        kind_cursor = self.conn.execute(
+            "DELETE FROM kind_stats WHERE guild_id = ? AND season = ?",
+            (guild_id, season),
+        )
         self.conn.commit()
-        return int(cursor.rowcount or 0)
+        return int((cursor.rowcount or 0) + (kind_cursor.rowcount or 0))
 
     # ---------------------------------------------------------------- 진행 상태
     def save_active_match(self, channel_id: int, data: str) -> None:
