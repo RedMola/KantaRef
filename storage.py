@@ -590,6 +590,23 @@ class Storage:
         ).fetchall()
         return [self._row_to_record(row) for row in rows]
 
+    def all_history(
+        self, guild_id: int, kind: str = "", limit: int = 1000
+    ) -> list[MatchRecord]:
+        """기보 전체(또는 한 종류만)를 최신순으로 돌려준다."""
+        if kind:
+            rows = self.conn.execute(
+                "SELECT * FROM history WHERE guild_id = ? AND kind = ? "
+                "ORDER BY id DESC LIMIT ?",
+                (guild_id, kind, limit),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM history WHERE guild_id = ? ORDER BY id DESC LIMIT ?",
+                (guild_id, limit),
+            ).fetchall()
+        return [self._row_to_record(row) for row in rows]
+
     def history_by_id(self, guild_id: int, record_id: int) -> MatchRecord | None:
         row = self.conn.execute(
             "SELECT * FROM history WHERE guild_id = ? AND id = ?",

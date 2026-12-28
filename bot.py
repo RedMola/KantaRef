@@ -17,7 +17,7 @@
     /전적 [유저]               - 전적·연승·업적
     /랭킹 [이번달]             - 서버 랭킹 TOP 10 (전체 또는 이번 달)
     /시즌초기화                - 이번 달 시즌 전적 지우기 (관리자)
-    /기보 [번호] [파일]        - 최근 판결 기록 또는 한 판 상세 보기
+    /기보 [번호] [종류] [파일] - 최근 판결 기록·한 판 상세 보기·기보 파일 내보내기
     /주제                      - 랜덤 주제 하나
     /키배강제종료 [사유] [유저]  - 경기·도전장 강제 종료 (관리자)
     /도움말                    - 명령어와 사용법
@@ -116,6 +116,7 @@ COUNTDOWN_SECONDS = 3
 KANTA_MAX_MINUTES = 10
 MATCH_MAX_MINUTES = 120
 HISTORY_LIMIT = 5
+HISTORY_EXPORT_LIMIT = 1000  # 기보 파일로 한 번에 내보낼 최대 판 수
 CUSTOM_TOPIC_LIMIT = 50  # 서버 주제 최대 개수
 CUSTOM_TOPIC_CHAR_LIMIT = 100  # 서버 주제 한 개 최대 길이
 PRACTICE_BOT_NAME = "🤖 연습 상대"  # 연습 모드 AI 상대 표시 이름
@@ -2984,21 +2985,35 @@ def _history_text(record: MatchRecord) -> str:
     return "\n".join(lines) + "\n"
 
 
-@bot.tree.command(name="기보", description="서버의 최근 판결 기록을 보여 줍니다.")
+def _history_export_text(records: list[MatchRecord], label: str) -> str:
+    """여러 판의 기보를 하나의 텍스트로 만든다. 오래된 판이 위에 오게 정렬한다."""
+    parts = [f"키배 심판 봇 기보 내보내기 · {label} · {len(records)}판"]
+    for record in reversed(records):
+        parts.append("")
+        parts.append("=" * 40)
+        parts.append(_history_text(record).rstrip())
+    return "\n".join(parts) + "\n"
+
+
+@bot.tree.command(
+    name="기보", description="최근 판결 기록을 보여 주거나 텍스트 파일로 내보냅니다."
+)
 @app_commands.describe(
     번호="한 판의 상세 내용을 볼 기록 번호 (선택)",
-    파일="True면 이 판을 텍스트 파일로 내려받습니다 (번호 필요)",
+    종류="파일로 내보낼 경기 종류 (비우면 전체)",
+    파일="True면 텍스트 파일로 내려받습니다 (번호가 없으면 종류 전체)",
+)
+@app_commands.choices(
+    종류=[app_commands.Choice(name=label, value=label) for label, _ in RANKING_KINDS]
 )
 @app_commands.guild_only()
 async def kb_history(
-    interaction: discord.Interaction, 번호: int | None = None, 파일: bool = False
+    interaction: discord.Interaction,
+    번호: int | None = None,
+    종류: str = "전체",
+    파일: bool = False,
 ) -> None:
     guild_id = interaction.guild_id or 0
-    if 파일 and 번호 is None:
-        await interaction.response.send_message(
-            "파일로 내보내려면 번호를 함께 넣어 주세요. (예: `/기보 번호:3 파일:True`)", ephemeral=True
-        )
-        return
     if 번호 is not None:
         record = storage().history_by_id(guild_id, 번호)
         if record is None:
@@ -3015,6 +3030,29 @@ async def kb_history(
             )
         else:
             await interaction.response.send_message(embed=embed)
+        return
+    if 파일:
+        kind = dict(RANKING_KINDS).get(종류, "")
+        kind_label = 종류 if kind else "전체"
+        records = storage().all_history(guild_id, kind, HISTORY_EXPORT_LIMIT + 1)
+        trimmed = len(records) > HISTORY_EXPORT_LIMIT
+        if trimmed:
+            records = records[:HISTORY_EXPORT_LIMIT]
+        if not records:
+            await interaction.response.send_message(
+                f"내보낼 {kind_label} 기보가 아직 없습니다.", ephemeral=True
+            )
+            return
+        payload = io.BytesIO(_history_export_text(records, kind_label).encode("utf-8"))
+        note = (
+            f"📜 {kind_label} 기보 최근 {HISTORY_EXPORT_LIMIT}판을 파일로 내보냈습니다."
+            if trimmed
+            else f"📜 {kind_label} 기보 {len(records)}판을 파일로 내보냈습니다."
+        )
+        await interaction.response.send_message(
+            content=note,
+            file=discord.File(payload, filename=f"history_{kind or 'all'}.txt"),
+        )
         return
     rows = storage().recent_history(guild_id, HISTORY_LIMIT)
     if not rows:
@@ -3044,7 +3082,10 @@ async def kb_history(
         color=discord.Color.gold(),
     )
     embed.set_footer(
-        text=f"최근 {HISTORY_LIMIT}판까지 보여 줍니다. `/기보 번호:<번호>`로 한 판을 자세히 볼 수 있습니다."
+        text=(
+            f"최근 {HISTORY_LIMIT}판까지 보여 줍니다. `/기보 번호:<번호>`로 한 판 상세, "
+            "`/기보 종류:칸타 파일:True`로 전체 기보를 파일로 받습니다."
+        )
     )
     await interaction.response.send_message(embed=embed)
 
@@ -3171,7 +3212,7 @@ HELP_SECTIONS: tuple[tuple[str, str], ...] = (
         "📊 기록",
         "`/전적 [유저]` — 승패·승률·연승·업적, 다른 유저와의 상대 전적\n"
         "`/랭킹 [이번달] [종류]` — 서버 랭킹 TOP 10 (전체 또는 이번 달, 경기 종류별)\n"
-        "`/기보 [번호] [파일]` — 최근 판결 기록 5판, 번호를 넣으면 한 판 상세, 파일을 켜면 텍스트로 내려받기\n"
+        "`/기보 [번호] [종류] [파일]` — 최근 판결 기록 5판, 번호를 넣으면 한 판 상세, 파일을 켜면 텍스트로 내려받기(종류를 비우면 전체)\n"
         "`/진단` — 봇이 이 채널을 읽고 보낼 수 있는지 확인",
     ),
     (
