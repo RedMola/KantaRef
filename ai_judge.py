@@ -204,6 +204,11 @@ SCORE_GUIDE = """
 [채점 지침]
 - 각 항목은 만점 대비 비율로 매긴다. 아주 잘함 80~100%, 잘함 60~80%, 보통 40~60%, 약함 15~40%, 거의 없음 0~15%.
 - 두 참가자를 같은 기준으로 나란히 비교한다. 한쪽이 그 항목에서 분명히 앞설 때만 큰 차이를 준다.
+- 참가자 이름은 주어지지 않는다. 익명의 A와 B로만 보고 채점하며, summary와 highlight에서도 참가자를 'A', 'B'로만 부른다.
+- A가 먼저 나왔거나 B가 나중에 나왔다는 순서, 말투, 분량은 점수에 반영하지 않는다.
+- 발언 수와 글자 수가 많다는 이유만으로 점수를 높이지 않는다. 짧아도 핵심을 찌르면 높게, 길어도 반복과 잡담이면 낮게 본다.
+- 객관 지표는 참고값이다. 지표 숫자가 크다고 그 항목 점수를 자동으로 높이지 않고, 발언 내용을 직접 읽고 판단한다.
+- 어느 쪽에도 유리하게 기울지 않는다. 항목마다 실제로 앞선 쪽에만 점수를 주고, 근거가 약하면 두 점수를 가깝게 매긴다.
 - 발언 기록과 객관 지표에 근거가 있는 점수만 준다. 근거 없이 점수를 크게 벌리지 않는다.
 - 항목별 점수를 먼저 정한 뒤, 그 점수에 맞게 summary와 highlight를 쓴다.
 """
@@ -418,8 +423,9 @@ def build_prompt(
     start_at: float = 0.0,
     end_at: float = 0.0,
 ) -> str:
+    # 참가자 이름은 편파를 막기 위해 프롬프트에 넣지 않는다. (name_a, name_b는 호출 호환용)
     topic_text = _normalize(topic)[:200] if topic else "자유 주제"
-    header = f"[주제] {topic_text}\n[참가자] A = {name_a[:50]}, B = {name_b[:50]}\n"
+    header = f"[주제] {topic_text}\n[참가자] 이름을 숨긴 A와 B\n"
     if kanta:
         header += (
             "[칸타 규칙] 이 경기는 칸타(카운트다운 욕배틀)다. 욕설은 허용이고 태도 점수는 없다. "
@@ -635,13 +641,90 @@ def _parse_verdict(
     )
 
 
-async def ai_judge(
+SIDE_LETTER_RE = re.compile(r"(?<![A-Za-z0-9])(A|B)(?![A-Za-z0-9])")
+
+
+def _swap_letters(text: str) -> str:
+    """A와 B 표기를 서로 바꾼다."""
+    return SIDE_LETTER_RE.sub(
+        lambda match: "B" if match.group(1) == "A" else "A", text
+    )
+
+
+def _with_names(text: str, name_a: str, name_b: str) -> str:
+    """A와 B 표기를 실제 참가자 이름으로 바꾼다."""
+    return SIDE_LETTER_RE.sub(
+        lambda match: name_a if match.group(1) == "A" else name_b, text
+    )
+
+
+def _flip_verdict(verdict: AIVerdict) -> AIVerdict:
+    """A와 B를 바꿔 판정한 결과를 원래 A/B 기준으로 되돌린다."""
+    winner = {"a": "b", "b": "a", "tie": "tie"}[verdict.winner]
+    return AIVerdict(
+        winner=winner,
+        a=verdict.b,
+        b=verdict.a,
+        margin=verdict.margin,
+        summary=_swap_letters(verdict.summary),
+        model=verdict.model,
+        highlight=_swap_letters(verdict.highlight),
+    )
+
+
+def _merge_sides(first: AISide, second: AISide) -> AISide:
+    categories = {
+        label: round((value + second.categories.get(label, value)) / 2, 1)
+        for label, value in first.categories.items()
+    }
+    return AISide(
+        categories=categories,
+        total=round(sum(categories.values()), 1),
+        best_line=first.best_line or second.best_line,
+    )
+
+
+def _combine_verdicts(first: AIVerdict, second: AIVerdict) -> AIVerdict:
+    """원래 순서 판정(first)과 순서를 바꾼 판정(second, 원래 기준으로 되돌림)을 평균 낸다."""
+    a = _merge_sides(first.a, second.a)
+    b = _merge_sides(first.b, second.b)
+    diff = a.total - b.total
+    if abs(diff) < 0.05:
+        winner = "tie"
+    elif diff > 0:
+        winner = "a"
+    else:
+        winner = "b"
+
+    if first.winner == winner:
+        pick = first
+    elif second.winner == winner:
+        pick = second
+    else:
+        pick = first if first.margin >= second.margin else second
+    summary = pick.summary
+    highlight = pick.highlight
+    if winner == "tie" and first.winner != second.winner:
+        # 순서에 따라 승자가 뒤바뀐 경우라 양쪽 글을 쓰지 않고 중립 문장으로 정리한다.
+        summary = "순서를 바꿔 두 번 판정한 결과가 엇갈려 무승부로 정리했습니다."
+        highlight = ""
+    return AIVerdict(
+        winner=winner,
+        a=a,
+        b=b,
+        margin=round(abs(diff), 1),
+        summary=summary,
+        model=first.model,
+        highlight=highlight,
+    )
+
+
+async def _request_verdict(
     config: AIConfig,
     topic: str | None,
-    name_a: str,
     entries_a: list[Entry],
-    name_b: str,
     entries_b: list[Entry],
+    *,
     banned_words: tuple[str, ...] = (),
     kanta: bool = False,
     jangae: bool = False,
@@ -650,7 +733,6 @@ async def ai_judge(
     start_at: float = 0.0,
     end_at: float = 0.0,
 ) -> AIVerdict:
-    """AI에게 키배 판정을 맡기고 결과를 돌려준다. 실패하면 AIJudgeError를 올린다."""
     if kanta:
         system_prompt = SYSTEM_PROMPT_KANTA
     elif geunseong:
@@ -671,9 +753,9 @@ async def ai_judge(
                 "role": "user",
                 "content": build_prompt(
                     topic,
-                    name_a,
+                    "",
                     entries_a,
-                    name_b,
+                    "",
                     entries_b,
                     banned_words=banned_words,
                     kanta=kanta,
@@ -692,6 +774,55 @@ async def ai_judge(
     return _parse_verdict(
         content, config, entries_a, entries_b, kanta=kanta, jangae=jangae, geunseong=geunseong
     )
+
+
+async def ai_judge(
+    config: AIConfig,
+    topic: str | None,
+    name_a: str,
+    entries_a: list[Entry],
+    name_b: str,
+    entries_b: list[Entry],
+    banned_words: tuple[str, ...] = (),
+    kanta: bool = False,
+    jangae: bool = False,
+    geunseong: bool = False,
+    tone: str = "",
+    start_at: float = 0.0,
+    end_at: float = 0.0,
+) -> AIVerdict:
+    """AI에게 키배 판정을 맡기고 결과를 돌려준다. 실패하면 AIJudgeError를 올린다.
+
+    위치 편파(A/B 순서)를 줄이려고 원래 순서와 A/B를 바꾼 순서로 두 번 판정한 뒤
+    항목별 점수를 평균 낸다. 이름은 프롬프트에 넣지 않는다.
+    """
+    options = dict(
+        banned_words=banned_words,
+        kanta=kanta,
+        jangae=jangae,
+        geunseong=geunseong,
+        tone=tone,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    first, second = await asyncio.gather(
+        _request_verdict(config, topic, entries_a, entries_b, **options),
+        _request_verdict(config, topic, entries_b, entries_a, **options),
+        return_exceptions=True,
+    )
+    if isinstance(first, BaseException):
+        if isinstance(second, BaseException):
+            if isinstance(first, AIJudgeError):
+                raise first
+            raise AIJudgeError(str(first) or type(first).__name__) from first
+        result = _flip_verdict(second)
+    elif isinstance(second, BaseException):
+        result = first
+    else:
+        result = _combine_verdicts(first, _flip_verdict(second))
+    result.summary = _normalize(_with_names(result.summary, name_a, name_b))[:800]
+    result.highlight = _normalize(_with_names(result.highlight, name_a, name_b))[:200]
+    return result
 
 
 async def ai_battle_line(
