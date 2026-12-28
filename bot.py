@@ -1126,6 +1126,8 @@ async def _judge_match(match: Match) -> tuple[Verdict, AIVerdict | None, bool]:
             jangae=is_jangae,
             geunseong=is_geunseong,
             tone=settings.ai_tone,
+            start_at=match.started_at,
+            end_at=match.ends_at,
         )
     except Exception as exc:  # AIJudgeError를 포함해 어떤 실패든 규칙 기반으로 대체
         print(f"[AI] 판정에 실패해 규칙 기반으로 대체합니다: {exc}")

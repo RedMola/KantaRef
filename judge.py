@@ -67,15 +67,18 @@ CITATION_WORDS = (
 
 # 기본 키배 태도 감점, 칸타·장애타 공격력 판정에 쓰는 욕설
 PROFANITY = (
-    "시발", "씨발", "ㅅㅂ", "ㅆㅂ", "병신", "븅신", "ㅄ", "지랄", "염병", "꺼져", "닥쳐",
-    "개소리", "헛소리", "미친", "정신 나갔", "뇌가 없", "찐따", "급식충", "틀딱", "한심",
-    "멍청", "바보", "등신", "개같",
+    "시발", "씨발", "시바", "씨바", "ㅅㅂ", "ㅆㅂ", "병신", "븅신", "ㅄ", "지랄", "염병",
+    "꺼져", "닥쳐", "개소리", "헛소리", "미친", "정신 나갔", "뇌가 없", "찐따", "급식충",
+    "틀딱", "한심", "멍청", "바보", "등신", "개같", "또라이", "개년", "개놈", "개자식",
+    "후레자식",
 )
 
 # 기본 키배 태도 감점, 칸타·장애타 공격력 판정에 쓰는 비하·조롱 표현
+# '수준', '알바', '코미디'처럼 평범한 말도 걸리는 단어는 조롱할 때 쓰는 형태만 넣는다.
 MOCKING = (
-    "니가 뭔데", "너나 잘", "수준", "어쩌라고", "그래서 뭐", "초딩", "국평오", "알바",
-    "웃기고 있네", "웃긴다", "말도 안 되는 소리", "코미디", "쇼 하네",
+    "니가 뭔데", "너나 잘", "수준 떨어", "수준도 안", "수준 보소", "수준이네", "수준이다",
+    "수준낮", "어쩌라고", "그래서 뭐", "초딩", "국평오", "알바 뛰", "알바냐", "알바질",
+    "웃기고 있네", "웃긴다", "말도 안 되는 소리", "코미디냐", "코미디 하네", "쇼 하네",
 )
 
 URL_RE = re.compile(r"https?://\S+")
@@ -176,12 +179,38 @@ def _banned_hits(text: str, rules: JudgeRules) -> int:
 
 def _attack_word_hits(text: str, rules: JudgeRules) -> int:
     """기본 키배의 태도 감점 대상이 되는 욕설·금지어 횟수."""
-    return _banned_hits(text, rules) + sum(text.count(word) for word in PROFANITY)
+    return _banned_hits(text, rules) + term_hits(text, PROFANITY)
+
+
+# '아까워', '아깝다'처럼 과거 언급이 아닌 말은 빼고 센다.
+PAST_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(r"아까(?!워|우|운|웠|웁)") if word == "아까" else re.compile(re.escape(word))
+    for word in PAST_WORDS
+) + (re.compile(r"그\s+때"),)
+
+# 일반 단어가 조롱·욕설로 잘못 세어지는 경우를 막는 예외
+TERM_EXCEPTIONS: dict[str, re.Pattern[str]] = {
+    "미친": re.compile(r"미친(?!\s*영향)"),
+}
+
+
+def term_hits(text: str, terms: tuple[str, ...] | list[str]) -> int:
+    """표현 목록이 글에 나온 횟수. 일부 표현은 예외를 두고 센다."""
+    total = 0
+    for word in terms:
+        if not word:
+            continue
+        pattern = TERM_EXCEPTIONS.get(word)
+        if pattern is not None:
+            total += len(pattern.findall(text))
+        else:
+            total += text.count(word)
+    return total
 
 
 def past_hits(text: str) -> int:
     """과거 언급 표현 횟수. (칸타 과거배제)"""
-    return sum(text.count(word) for word in PAST_WORDS)
+    return sum(len(pattern.findall(text)) for pattern in PAST_PATTERNS)
 
 
 def _jangae_terms(rules: JudgeRules) -> tuple[str, ...]:
@@ -225,8 +254,8 @@ def _score_jangae(entries: list[Entry], rules: JudgeRules) -> SideScore:
     char_count = len(re.sub(r"\s", "", text))
     message_count = len(entries)
     terms = _jangae_terms(rules)
-    hits = sum(text.count(word) for word in terms)
-    distinct = sum(1 for word in terms if word in text)
+    hits = term_hits(text, terms)
+    distinct = sum(1 for word in terms if term_hits(text, (word,)) > 0)
 
     profanity = min(JANGAE_CATEGORY_MAX["욕설력"], hits * 2.5)
     power = min(JANGAE_CATEGORY_MAX["화력"], hits / message_count * 10)
@@ -252,7 +281,7 @@ def _score_jangae(entries: list[Entry], rules: JudgeRules) -> SideScore:
         content = entry.content.strip()
         if not content:
             continue
-        rank = (sum(content.count(word) for word in terms), len(content))
+        rank = (term_hits(content, terms), len(content))
         if rank > best_rank:
             best_rank = rank
             best_line = content
@@ -280,10 +309,10 @@ def _score_kanta(entries: list[Entry], rules: JudgeRules) -> SideScore:
     attack_terms = tuple(
         dict.fromkeys(word for word in (*PROFANITY, *MOCKING, *rules.banned_words) if word)
     )
-    attack_hits = sum(text.count(word) for word in attack_terms)
-    distinct_attacks = sum(1 for word in attack_terms if word in text)
-    exploit_hits = sum(text.count(word) for word in EXPLOIT_WORDS)
-    counter_hits = sum(text.count(word) for word in COUNTER_WORDS)
+    attack_hits = term_hits(text, attack_terms)
+    distinct_attacks = sum(1 for word in attack_terms if term_hits(text, (word,)) > 0)
+    exploit_hits = term_hits(text, EXPLOIT_WORDS)
+    counter_hits = term_hits(text, COUNTER_WORDS)
     reply_count = sum(1 for entry in entries if entry.replied_to_opponent)
     question_count = min(text.count("?"), 5)
 
@@ -322,9 +351,9 @@ def _score_kanta(entries: list[Entry], rules: JudgeRules) -> SideScore:
         if not content:
             continue
         rank = (
-            sum(content.count(word) for word in attack_terms) * 2.0
-            + sum(content.count(word) for word in EXPLOIT_WORDS) * 2.0
-            + sum(content.count(word) for word in COUNTER_WORDS) * 1.5
+            term_hits(content, attack_terms) * 2.0
+            + term_hits(content, EXPLOIT_WORDS) * 2.0
+            + term_hits(content, COUNTER_WORDS) * 1.5
             + (4.0 if entry.replied_to_opponent else 0.0)
             + len(content) / 120
         )
@@ -462,7 +491,7 @@ def score_side(entries: list[Entry], rules: JudgeRules = DEFAULT_RULES) -> SideS
     # 태도 (20): 감점 방식. 욕설·금지어는 서버 설정 감점 폭을 따른다.
     # 칸타에서는 욕설을 감점하지 않고, 과거 언급이 있으면 실격이다.
     profanity_hits = _attack_word_hits(text, rules)
-    mocking_hits = sum(text.count(word) for word in MOCKING) + len(LAUGH_RE.findall(text))
+    mocking_hits = term_hits(text, MOCKING) + len(LAUGH_RE.findall(text))
     past_count = past_hits(text) if rules.forbid_past else 0
     if past_count:
         manner = 0.0

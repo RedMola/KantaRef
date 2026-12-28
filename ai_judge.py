@@ -20,10 +20,22 @@ import aiohttp
 
 from judge import (
     CATEGORY_MAX,
+    CITATION_WORDS,
+    COUNTER_WORDS,
+    EXPLOIT_WORDS,
     GEUNSEONG_CATEGORY_MAX,
     JANGAE_CATEGORY_MAX,
     KANTA_CATEGORY_MAX,
+    LAUGH_RE,
+    LOGIC_WORDS,
+    MOCKING,
+    NUMBER_RE,
+    PROFANITY,
+    REBUTTAL_WORDS,
+    URL_RE,
     Entry,
+    past_hits,
+    term_hits,
 )
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -187,6 +199,15 @@ SYSTEM_PROMPT_BATTLE = """너는 한국 인터넷 커뮤니티의 '칸타(카운
 """
 
 
+# AI 심판이 점수를 매기는 기준 (모든 모드에 공통으로 붙인다)
+SCORE_GUIDE = """
+[채점 지침]
+- 각 항목은 만점 대비 비율로 매긴다. 아주 잘함 80~100%, 잘함 60~80%, 보통 40~60%, 약함 15~40%, 거의 없음 0~15%.
+- 두 참가자를 같은 기준으로 나란히 비교한다. 한쪽이 그 항목에서 분명히 앞설 때만 큰 차이를 준다.
+- 발언 기록과 객관 지표에 근거가 있는 점수만 준다. 근거 없이 점수를 크게 벌리지 않는다.
+- 항목별 점수를 먼저 정한 뒤, 그 점수에 맞게 summary와 highlight를 쓴다.
+"""
+
 # AI 심판 말투 지침 (/설정 ai말투)
 TONE_INSTRUCTIONS = {
     "진지": "차분하고 진지한 심판 말투로, 담백하게 정리한다.",
@@ -282,7 +303,7 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _transcript(entries: list[Entry]) -> str:
+def _transcript(entries: list[Entry], start_at: float = 0.0) -> str:
     lines: list[str] = []
     for index, entry in enumerate(entries, 1):
         content = _normalize(entry.content)
@@ -293,14 +314,95 @@ def _transcript(entries: list[Entry]) -> str:
             extras.append(f"첨부 {entry.attachments}개")
         if entry.replied_to_opponent:
             extras.append("상대 발언에 답장")
+        stamp = ""
+        if start_at > 0 and entry.at > 0:
+            offset = max(int(entry.at - start_at), 0)
+            stamp = f"[+{offset // 60}:{offset % 60:02d}] "
         suffix = f" ({', '.join(extras)})" if extras else ""
-        lines.append(f"{index}. {content or '(내용 없음)'}{suffix}")
+        lines.append(f"{index}. {stamp}{content or '(내용 없음)'}{suffix}")
     if not lines:
         return "(발언 없음)"
     text = "\n".join(lines)
     if len(text) > TRANSCRIPT_LIMIT:
-        text = "…(앞부분 생략)\n" + text[-TRANSCRIPT_LIMIT:]
+        # 첫 공격과 최근 흐름을 모두 보도록 앞과 뒤를 함께 남긴다.
+        head = TRANSCRIPT_LIMIT // 4
+        tail = TRANSCRIPT_LIMIT - head
+        text = f"{text[:head]}\n…(중간 생략)…\n{text[-tail:]}"
     return text
+
+
+def _side_facts(
+    entries: list[Entry],
+    banned_words: tuple[str, ...] = (),
+    *,
+    kanta: bool = False,
+    jangae: bool = False,
+    geunseong: bool = False,
+    start_at: float = 0.0,
+    end_at: float = 0.0,
+) -> str:
+    """AI가 점수 근거로 쓸 객관 수치를 만든다. (규칙으로 센 참고값)"""
+    text = "\n".join(entry.content for entry in entries if entry.content)
+    char_count = len(re.sub(r"\s", "", text))
+    message_count = len(entries)
+    reply_count = sum(1 for entry in entries if entry.replied_to_opponent)
+    attachment_count = sum(entry.attachments for entry in entries)
+    normalized = [re.sub(r"\s+", "", entry.content) for entry in entries if entry.content.strip()]
+    duplicate_count = len(normalized) - len(set(normalized))
+    lines = [
+        f"발언 {message_count}개, {char_count}자, 상대 답장 {reply_count}회, 첨부 {attachment_count}개"
+    ]
+    attack_terms = tuple(
+        dict.fromkeys(word for word in (*PROFANITY, *MOCKING, *banned_words) if word)
+    )
+    if kanta:
+        attacks = term_hits(text, attack_terms)
+        distinct = sum(1 for word in attack_terms if term_hits(text, (word,)) > 0)
+        exploit = term_hits(text, EXPLOIT_WORDS)
+        counter = term_hits(text, COUNTER_WORDS)
+        questions = min(text.count("?"), 5)
+        laughs = len(LAUGH_RE.findall(text))
+        past = past_hits(text)
+        lines.append(
+            f"욕설·비하 {attacks}회(서로 다른 표현 {distinct}가지), 꼬투리 표현 {exploit}회, "
+            f"받아치기 표현 {counter}회, 물음표 {questions}개, 웃음 표현 {laughs}회"
+        )
+        lines.append(f"과거 언급 {past}회, 같은 말 반복 {duplicate_count}회")
+    elif jangae:
+        attacks = term_hits(text, attack_terms)
+        distinct = sum(1 for word in attack_terms if term_hits(text, (word,)) > 0)
+        lines.append(
+            f"욕설·비하 {attacks}회(서로 다른 표현 {distinct}가지), 같은 말 반복 {duplicate_count}회"
+        )
+    elif geunseong:
+        window = end_at - start_at if end_at > start_at else 0.0
+        times = [entry.at for entry in entries if entry.at > 0]
+        if window > 0 and times:
+            covered = {
+                min(int((min(max(at, start_at), end_at) - start_at) / window * 4), 3)
+                for at in times
+            }
+            last = max(min(max(at, start_at), end_at) for at in times) - start_at
+            lines.append(
+                f"진행 {int(window)}초 중 마지막 발언 +{int(last)}초, 발언 있는 구간 {len(covered)}/4"
+            )
+        lines.append(f"같은 말 반복 {duplicate_count}회")
+    else:
+        logic = term_hits(text, LOGIC_WORDS)
+        rebuttal = term_hits(text, REBUTTAL_WORDS)
+        citation = term_hits(text, CITATION_WORDS)
+        urls = len(URL_RE.findall(text))
+        numbers = len(NUMBER_RE.findall(text))
+        attacks = term_hits(text, (*PROFANITY, *banned_words))
+        mock = term_hits(text, MOCKING) + len(LAUGH_RE.findall(text))
+        lines.append(
+            f"연결어 {logic}회, 반박 표현 {rebuttal}회, 출처 표현 {citation}회, "
+            f"링크 {urls}개, 숫자·통계 {numbers}회"
+        )
+        lines.append(
+            f"욕설·금지어 {attacks}회, 비하·조롱 {mock}회, 같은 말 반복 {duplicate_count}회"
+        )
+    return "\n".join(lines)
 
 
 def build_prompt(
@@ -313,6 +415,8 @@ def build_prompt(
     kanta: bool = False,
     jangae: bool = False,
     geunseong: bool = False,
+    start_at: float = 0.0,
+    end_at: float = 0.0,
 ) -> str:
     topic_text = _normalize(topic)[:200] if topic else "자유 주제"
     header = f"[주제] {topic_text}\n[참가자] A = {name_a[:50]}, B = {name_b[:50]}\n"
@@ -340,10 +444,32 @@ def build_prompt(
             f"[이 서버의 금지어] {', '.join(banned_words)} "
             "— 이런 표현이 나오면 태도를 크게 감점한다.\n"
         )
+    facts_a = _side_facts(
+        entries_a,
+        banned_words,
+        kanta=kanta,
+        jangae=jangae,
+        geunseong=geunseong,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    facts_b = _side_facts(
+        entries_b,
+        banned_words,
+        kanta=kanta,
+        jangae=jangae,
+        geunseong=geunseong,
+        start_at=start_at,
+        end_at=end_at,
+    )
     return (
         f"{header}\n"
-        f"[A의 발언]\n{_transcript(entries_a)}\n\n"
-        f"[B의 발언]\n{_transcript(entries_b)}"
+        "[안내] 아래 '객관 지표'는 프로그램이 발언에서 규칙으로 센 참고 수치다. "
+        "점수를 매길 때 발언 기록과 함께 근거로 쓴다.\n"
+        f"[객관 지표 · A]\n{facts_a}\n"
+        f"[객관 지표 · B]\n{facts_b}\n\n"
+        f"[A의 발언]\n{_transcript(entries_a, start_at)}\n\n"
+        f"[B의 발언]\n{_transcript(entries_b, start_at)}"
     )
 
 
@@ -521,6 +647,8 @@ async def ai_judge(
     jangae: bool = False,
     geunseong: bool = False,
     tone: str = "",
+    start_at: float = 0.0,
+    end_at: float = 0.0,
 ) -> AIVerdict:
     """AI에게 키배 판정을 맡기고 결과를 돌려준다. 실패하면 AIJudgeError를 올린다."""
     if kanta:
@@ -531,6 +659,7 @@ async def ai_judge(
         system_prompt = SYSTEM_PROMPT_JANGAE
     else:
         system_prompt = SYSTEM_PROMPT
+    system_prompt += SCORE_GUIDE
     tone_text = TONE_INSTRUCTIONS.get(tone, "")
     if tone_text:
         system_prompt += f"\n\n[말투 지침]\n{tone_text} 이 지침은 summary와 highlight에만 적용한다."
@@ -550,10 +679,12 @@ async def ai_judge(
                     kanta=kanta,
                     jangae=jangae,
                     geunseong=geunseong,
+                    start_at=start_at,
+                    end_at=end_at,
                 ),
             },
         ],
-        "temperature": 0.4,
+        "temperature": 0.2,
         "max_tokens": 2000,
         "response_format": {"type": "json_object"},
     }
